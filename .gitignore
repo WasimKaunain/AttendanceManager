@@ -28,6 +28,23 @@ yarn-error.log*
 # Environment Files (ROOT)
 # ==============================
 .env
+.env.docker
+.env.docker.*
+!.env.docker.example
+
+# Backups and Docker local data/logs
+backups/
+docker-data/
+docker-logs/
+
+# Python / Cache
+.pytest_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
 
 # ==============================
 # OS / Editor Files
