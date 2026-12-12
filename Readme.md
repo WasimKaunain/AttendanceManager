@@ -35,6 +35,9 @@ AttendanceManager/
 
 ## Documentation
 
+- [VPS Deployment Runbook](docs/VPS_DEPLOYMENT_RUNBOOK.md)
+- [Technical Handover Handbook (Markdown)](docs/ATTENDANCE_MANAGER_TECHNICAL_HANDBOOK.md)
+- [Technical Handover Handbook (PDF)](docs/ATTENDANCE_MANAGER_TECHNICAL_HANDBOOK.pdf)
 - [Docker Local & Development Setup](DOCKER_SETUP.md)
 - [VPS Production Deployment Guide](DEPLOYMENT_GUIDE.md)
 - [Privacy Policy](docs/privacy-policy.md)
