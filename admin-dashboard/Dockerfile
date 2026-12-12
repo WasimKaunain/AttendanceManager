@@ -36,6 +36,8 @@ FROM nginx:1.27-alpine AS runtime
 
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY 15-trusted-edge-proxies.sh /docker-entrypoint.d/15-trusted-edge-proxies.sh
+RUN touch /etc/nginx/conf.d/trusted-edge-proxies.inc && chmod +x /docker-entrypoint.d/15-trusted-edge-proxies.sh
 
 EXPOSE 80
 

@@ -19,3 +19,8 @@ export const deleteUser = async (id) => {
   const res = await api.delete(`/users/${id}`);
   return res.data;
 };
+
+export const viewUserPassword = async (id, { signal } = {}) => {
+  const res = await api.get(`/users/${id}/password`, { signal });
+  return res.data;
+};

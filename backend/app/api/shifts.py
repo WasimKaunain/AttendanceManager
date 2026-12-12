@@ -12,12 +12,7 @@ from fastapi import HTTPException
 router = APIRouter(prefix="/shifts", tags=["Shifts"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 def _audit_user(user: dict) -> dict:

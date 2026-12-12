@@ -1,54 +1,43 @@
 # Attendance Manager
 
-Attendance Manager is a workforce attendance and project management platform designed for construction and field operations. The system enables organizations to manage workers, projects, sites, attendance records, payroll data, and reporting through a centralized web-based administration portal.
+Attendance Manager is a construction workforce attendance and project management platform. It enables administrators and roaming site supervisors to manage projects, sites, geofences, workers, face-recognition attendance, payroll, and reports across a web admin dashboard and a native Android application (`AttendCrew`).
 
 ## Features
 
-* Multi-project and multi-site management
-* Worker onboarding and profile management
-* GPS-based attendance monitoring
-* Face enrollment and verification support
-* Real-time attendance tracking
-* Payroll and salary management
-* Bulk worker import via Excel
-* Attendance and payroll reporting
-* Role-based access control
-* Audit logging and activity tracking
+- Multi-project and multi-site management with circle/polygon geofencing
+- Worker onboarding, asset management, and bulk Excel validation/import
+- On-device face recognition (MobileFaceNet TFLite) and offline-first synchronization
+- Real-time attendance tracking, payroll calculations, and PDF/Excel reporting
+- Role-based access control (`admin`, `site_incharge`) and audit logging
 
-## System Components
+## Repository Structure
 
-### Admin Dashboard
-
-Web-based portal for administrators and project managers to manage workforce operations.
-
-### Backend Services
-
-REST APIs powering authentication, attendance processing, reporting, payroll calculations, and worker management.
+```text
+AttendanceManager/
+├── backend/            # FastAPI, SQLAlchemy, Alembic, PostgreSQL API
+├── admin-dashboard/    # React 19, Vite 7, Tailwind CSS admin portal
+├── APK/                # Independent Git repository (WasimKaunain/AttendCrew)
+├── deploy/             # VPS bootstrap, Caddy HTTPS, deploy/update/backup/rollback scripts
+├── docker/scripts/     # Local production Docker helper scripts
+├── docs/               # Project documentation (privacy policy, etc.)
+├── docker-compose.yml
+├── docker-compose.dev.yml
+├── docker-compose.prod.yml
+└── docker-compose.vps.yml
+```
 
 ## Technology Stack
 
-### Frontend
+- **Admin Dashboard**: React 19, Vite 7, Tailwind CSS, Nginx
+- **Backend API**: Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL 16
+- **Mobile App (`APK/`)**: Kotlin, Jetpack Compose, CameraX, ML Kit, TensorFlow Lite (MobileFaceNet), Room + SQLCipher
+- **Infrastructure & Storage**: Docker Compose, Caddy (HTTPS/Let's Encrypt), Cloudflare R2, Mailgun
 
-* React
-* TypeScript
-* Tailwind CSS
+## Documentation
 
-### Backend
-
-* JavaScript
-* Python
-* PostgreSQL
-
-
-## Security
-
-* Role-based authorization
-* Secure API communication
-* Data validation and access controls
-
-## Status
-
-Actively maintained and under continuous development.
+- [Docker Local & Development Setup](DOCKER_SETUP.md)
+- [VPS Production Deployment Guide](DEPLOYMENT_GUIDE.md)
+- [Privacy Policy](docs/privacy-policy.md)
 
 ## License
 

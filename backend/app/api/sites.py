@@ -15,12 +15,7 @@ import pytz
 router = APIRouter(prefix="/sites", tags=["Sites"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 def _audit_user(user: dict) -> dict:
@@ -87,7 +82,11 @@ def list_sites(include_deleted: bool = False, db: Session = Depends(get_db)):
     return query.all()
 
 @router.get("/by-project/{project_id}")
-def get_sites_by_project(project_id: UUID, db: Session = Depends(get_db)):
+def get_sites_by_project(
+    project_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_admin),
+):
 
     sites = (db.query(Site).filter(Site.project_id == project_id,Site.is_deleted == False).order_by(Site.name).all())
 

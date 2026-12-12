@@ -136,3 +136,41 @@ If an accidental container or volume deletion occurs:
 - **Backend fails to start**: Check `./docker/scripts/prod-logs.sh backend` for missing `SECRET_KEY`, `PASSWORD_ENCRYPTION_KEY`, or `DATABASE_URL` mismatch.
 - **502 Bad Gateway from Nginx**: Confirm `attendancemanager-prod-backend-1` is healthy (`./docker/scripts/prod-status.sh`).
 - **CORS errors**: Update `CORS_ORIGINS` in `.env.docker.prod` and recreate `backend`.
+
+---
+
+## HTTPS, Origin Protection & Trusted Proxy Setup
+
+The `frontend` Nginx container listens on HTTP port `80` and expects TLS termination at an external edge (such as a host-level Nginx/Caddy reverse proxy or an external CDN/WAF):
+
+1. **Two Distinct Proxy Trust Boundaries**:
+   - **Boundary A — External TLS Edge -> Nginx (`NGINX_TRUSTED_EDGE_PROXY_CIDRS`)**:
+     - Configured on `frontend` via `NGINX_TRUSTED_EDGE_PROXY_CIDRS` (comma-separated CIDRs, default empty = untrusted).
+     - `admin-dashboard/nginx.conf` uses `geo $remote_addr $is_trusted_edge_proxy` (default `0`) and only preserves `X-Forwarded-Proto: https` when the immediate connection comes from a listed CIDR. Untrusted direct HTTP clients cannot spoof `X-Forwarded-Proto: https`.
+     - The external TLS proxy must overwrite (not blindly append) client-supplied `X-Forwarded-Proto` and `X-Forwarded-For`.
+   - **Boundary B — Internal Nginx -> Backend (`TRUSTED_PROXY_CIDRS` & `FORWARDED_ALLOW_IPS`)**:
+     - Configured on `backend`:
+       - Production (`docker-compose.prod.yml`): `frontend` is pinned to `172.19.0.4` on `app_network` (`172.19.0.0/16`), and `TRUSTED_PROXY_CIDRS` defaults to `172.19.0.4/32` while `FORWARDED_ALLOW_IPS` defaults to `172.19.0.4`. PostgreSQL (`172.19.0.3`) and other internal peers are not trusted as HTTP proxies.
+       - Development (`docker-compose.dev.yml`): defaults to `127.0.0.1/32,172.18.0.0/16` and `127.0.0.1,172.18.0.0/16`.
+     - Controls which internal proxy addresses Uvicorn (`--proxy-headers`) and `rate_limiter.py` trust for `X-Forwarded-For` / `X-Forwarded-Proto`. Never mix external edge CIDRs (`NGINX_TRUSTED_EDGE_PROXY_CIDRS`) into `TRUSTED_PROXY_CIDRS` or `FORWARDED_ALLOW_IPS` unless the external proxy connects directly to `backend` (which is unpublished in production).
+2. **IPv4 and IPv6 Configuration Examples**:
+   - Docker `app_network` is IPv4-only (`172.19.0.0/16` in prod). Keep `TRUSTED_PROXY_CIDRS` and `FORWARDED_ALLOW_IPS` aligned on IPv4 unless IPv6 is enabled on the Docker network.
+   - Example `.env.docker.prod` when a host-local TLS proxy connects via IPv4 (and optionally IPv6 loopback):
+     - `NGINX_TRUSTED_EDGE_PROXY_CIDRS=127.0.0.1/32` (or `127.0.0.1/32,::1/128` if IPv6 loopback is enabled)
+     - `FRONTEND_HTTP_PORT=127.0.0.1:80`
+3. **Prevent Direct-Origin Bypass & Enable HSTS Safely**:
+   - Restrict host port `80` via firewall or bind `FRONTEND_HTTP_PORT=127.0.0.1:80` so clients cannot bypass the external TLS proxy.
+   - `Strict-Transport-Security` is intentionally omitted from `admin-dashboard/nginx.conf` until HTTPS is verified end-to-end. Enable HSTS at the TLS edge only after HTTPS is confirmed working.
+4. **Single-Worker Note**:
+   - `backend/Dockerfile` runs `--workers 1` because OTP state (`otp_store.py`) and `SlidingWindowRateLimiter` are in-process; scaling to multiple workers/replicas requires Redis.
+
+---
+
+## Production Database Migration Prerequisite (`b2c3d4e5f6a7` -> `c3d4e5f6a7b8`)
+
+- **Development** is already at `c3d4e5f6a7b8 (head)`.
+- **Production** (`attendancemanager-prod-db-1`) is at `b2c3d4e5f6a7` and **must** be migrated before recreating the `backend` container with Phase 2C+ code:
+  1. Create and checksum-verify a backup: `./docker/scripts/prod-backup.sh` and `sha256sum -c <backup>.dump.sha256`.
+  2. Verify current revision inside the production backend: `alembic current` (`b2c3d4e5f6a7`).
+  3. Apply the additive migration: `alembic upgrade c3d4e5f6a7b8`.
+  4. Confirm `alembic current` reports `c3d4e5f6a7b8 (head)`, then recreate `backend` and `frontend`.

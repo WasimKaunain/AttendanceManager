@@ -3,10 +3,10 @@ import os
 from botocore.client import Config
 from botocore.exceptions import ClientError
 
-R2_ENDPOINT = os.getenv("R2_ENDPOINT")
-R2_ACCESS_KEY = os.getenv("R2_ACCESS_KEY")
-R2_SECRET_KEY = os.getenv("R2_SECRET_KEY")
-R2_BUCKET = os.getenv("R2_BUCKET")
+R2_ENDPOINT = os.getenv("R2_ENDPOINT") or None
+R2_ACCESS_KEY = os.getenv("R2_ACCESS_KEY") or None
+R2_SECRET_KEY = os.getenv("R2_SECRET_KEY") or None
+R2_BUCKET = os.getenv("R2_BUCKET") or None
 
 s3 = boto3.client(
     "s3",

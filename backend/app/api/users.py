@@ -1,23 +1,22 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 from uuid import UUID
 
 from app.db.session import SessionLocal
 from app.models.user import User
-from app.schemas.user import UserCreate, UserUpdate, UserResponse
+from app.schemas.user import UserCreate, UserUpdate, UserResponse, UserPasswordResponse
 from app.core.security import hash_password
+from app.core.password_encryption import (
+    encrypt_site_incharge_password,
+    decrypt_site_incharge_password,
+)
 from app.core.dependencies import require_admin
 from app.services.audit_service import log_action
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 def _audit_user(user: dict) -> dict:
@@ -28,12 +27,29 @@ def _audit_user(user: dict) -> dict:
     }
 
 
+def _serialize_user(user: User) -> dict:
+    return {
+        "id": user.id,
+        "employee_name": user.employee_name,
+        "username": user.username,
+        "email": user.email,
+        "role": user.role,
+        "site_id": user.site_id,
+        "status": user.status,
+        "has_viewable_password": (
+            user.role == "site_incharge"
+            and bool(getattr(user, "encrypted_password", None))
+        ),
+    }
+
+
 @router.get("", response_model=list[UserResponse])
 def get_users(
     db: Session = Depends(get_db),
     _: dict = Depends(require_admin)
 ):
-    return db.query(User).all()
+    users = db.query(User).all()
+    return [_serialize_user(u) for u in users]
 
 
 @router.post("", response_model=UserResponse)
@@ -53,14 +69,21 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), current_admin: 
         if email_exists:
             raise HTTPException(status_code=400, detail="Email already in use")
 
+    role_lower = data.role.lower()
+    encrypted_pw = (
+        encrypt_site_incharge_password(data.password)
+        if role_lower != "admin"
+        else None
+    )
+
     new_user = User(
         employee_name=data.employee_name,
         username=data.username,
         email=data.email,
         password_hash=hash_password(data.password),
-        plain_password=data.password if data.role.lower() != "admin" else None,
-        role=data.role.lower(),
-        site_id=data.site_id if data.role.lower() != "admin" else None,
+        encrypted_password=encrypted_pw,
+        role=role_lower,
+        site_id=data.site_id if role_lower != "admin" else None,
         status=data.status
     )
 
@@ -75,7 +98,7 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), current_admin: 
         details=f"User {new_user.username} created",
         **_audit_user(current_admin),
     )
-    return new_user
+    return _serialize_user(new_user)
 
 
 @router.patch("/{user_id}", response_model=UserResponse)
@@ -107,6 +130,8 @@ def update_user(user_id: UUID, data: UserUpdate, db: Session = Depends(get_db), 
 
     if data.role:
         user.role = data.role.lower()
+        if user.role == "admin":
+            user.encrypted_password = None
 
     if data.site_id is not None:
         user.site_id = data.site_id
@@ -116,9 +141,10 @@ def update_user(user_id: UUID, data: UserUpdate, db: Session = Depends(get_db), 
 
     if data.password:
         user.password_hash = hash_password(data.password)
-        # Keep plain_password in sync for site_incharge
         if user.role != "admin":
-            user.plain_password = data.password
+            user.encrypted_password = encrypt_site_incharge_password(data.password)
+        else:
+            user.encrypted_password = None
 
     db.commit()
     db.refresh(user)
@@ -130,7 +156,56 @@ def update_user(user_id: UUID, data: UserUpdate, db: Session = Depends(get_db), 
         details=f"User {user.username} updated",
         **_audit_user(current_admin),
     )
-    return user
+    return _serialize_user(user)
+
+
+@router.get("/{user_id}/password", response_model=UserPasswordResponse)
+def view_user_password(
+    user_id: UUID,
+    response: Response,
+    db: Session = Depends(get_db),
+    current_admin: dict = Depends(require_admin),
+):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.role != "site_incharge":
+        raise HTTPException(
+            status_code=403,
+            detail="Password viewing is only available for site_incharge accounts",
+        )
+
+    if not user.encrypted_password:
+        raise HTTPException(
+            status_code=404,
+            detail="No encrypted password stored for this user. Reset password to record it.",
+        )
+
+    try:
+        decrypted_password = decrypt_site_incharge_password(user.encrypted_password)
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to decrypt stored password.",
+        )
+
+    log_action(
+        db=db,
+        action="view_password",
+        entity_type="user",
+        entity_id=str(user.id),
+        details=f"Viewed password for site_incharge {user.username}",
+        **_audit_user(current_admin),
+    )
+
+    return {
+        "user_id": user.id,
+        "username": user.username,
+        "password": decrypted_password,
+    }
 
 
 @router.delete("/{user_id}")

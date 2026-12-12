@@ -2,7 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.schemas.auth import LoginRequest, TokenResponse, ForgotPasswordRequest, VerifyOTPRequest, ResetPasswordRequest
-from app.core.security import create_access_token, hash_password
+from app.core.rate_limiter import rate_limit_dependency
+from app.core.security import create_access_token, hash_password, password_fingerprint
 from app.services.user_service import authenticate_user
 from app.services.email_service import send_otp_email
 from app.services import otp_store
@@ -13,15 +14,24 @@ from app.db.session import SessionLocal
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    dependencies=[
+        Depends(
+            rate_limit_dependency(
+                "auth_login",
+                default_max=20,
+                default_window_seconds=60,
+                account_field="username",
+                default_account_max=5,
+            )
+        )
+    ],
+)
 def login(data: LoginRequest, db: Session = Depends(get_db)):
     user = authenticate_user(db, data.username, data.password)
 
@@ -31,7 +41,11 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
     if data.login_as and user.role != data.login_as:
         raise HTTPException(status_code=403,detail=f"This account is not allowed for '{data.login_as}' login")
 
-    token_data = {"sub": str(user.id),"role": user.role,}
+    token_data = {
+        "sub": str(user.id),
+        "role": user.role,
+        "pv": password_fingerprint(user.password_hash),
+    }
 
     # Include display name if available
     if hasattr(user, "employee_name") and user.employee_name:
@@ -71,24 +85,34 @@ def login(data: LoginRequest, db: Session = Depends(get_db)):
 
 # ── Forgot Password ────────────────────────────────────────────────────────────
 
-@router.post("/forgot-password")
+@router.post(
+    "/forgot-password",
+    dependencies=[
+        Depends(
+            rate_limit_dependency(
+                "auth_forgot_password",
+                default_max=15,
+                default_window_seconds=300,
+                account_field="email",
+                default_account_max=5,
+            )
+        )
+    ],
+)
 def forgot_password(data: ForgotPasswordRequest, db: Session = Depends(get_db)):
     """
     Step 1 — verify the email belongs to an active admin, then send OTP.
-    Returns 404 if no matching admin record is found.
+    Returns a consistent generic response to prevent account/role enumeration.
     """
+    generic_response = {
+        "message": "If an eligible admin account exists for this email, an OTP has been sent."
+    }
     user = db.query(User).filter(User.email == data.email).first()
 
-    if not user:
-        raise HTTPException(status_code=404, detail="No account found with this email address.")
+    if not user or user.role != "admin" or (user.status or "").lower() != "active":
+        return generic_response
 
-    if user.role != "admin":
-        raise HTTPException(status_code=403, detail="Password reset via email is only available for admin accounts.")
-
-    if user.status != "active":
-        raise HTTPException(status_code=403, detail="This account is inactive. Contact your administrator.")
-
-    # Valid admin — generate and send OTP
+    # Valid active admin — generate and send OTP
     otp = otp_store.generate_otp()
     otp_store.save_otp(str(data.email), otp)
     try:
@@ -97,15 +121,28 @@ def forgot_password(data: ForgotPasswordRequest, db: Session = Depends(get_db)):
             otp=otp,
             username=user.employee_name or user.username,
         )
-    except Exception as e:
+    except Exception:
         # Clean up the saved OTP so user can retry
         otp_store.consume_otp(str(data.email))
         raise HTTPException(status_code=500, detail="Failed to send OTP email. Please try again later.")
 
-    return {"message": "OTP sent successfully."}
+    return generic_response
 
 
-@router.post("/verify-otp")
+@router.post(
+    "/verify-otp",
+    dependencies=[
+        Depends(
+            rate_limit_dependency(
+                "auth_verify_otp",
+                default_max=15,
+                default_window_seconds=300,
+                account_field="email",
+                default_account_max=5,
+            )
+        )
+    ],
+)
 def verify_otp(data: VerifyOTPRequest):
     """
     Step 2 — user submits the OTP received in email.
@@ -117,7 +154,20 @@ def verify_otp(data: VerifyOTPRequest):
     return {"message": "OTP verified"}
 
 
-@router.post("/reset-password")
+@router.post(
+    "/reset-password",
+    dependencies=[
+        Depends(
+            rate_limit_dependency(
+                "auth_reset_password",
+                default_max=15,
+                default_window_seconds=300,
+                account_field="email",
+                default_account_max=5,
+            )
+        )
+    ],
+)
 def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_db)):
     """
     Step 3 — user submits new password.

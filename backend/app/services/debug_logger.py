@@ -4,8 +4,12 @@ Writes to:  geofence_logs  and  face_logs  tables in PostgreSQL.
 These persist across Render restarts and redeploys.
 """
 
+import logging
+from sqlalchemy.exc import IntegrityError
 from app.db.session import SessionLocal
 from app.models.debug_log import GeofenceLog, FaceLog
+
+logger = logging.getLogger(__name__)
 
 
 def log_face(
@@ -20,11 +24,13 @@ def log_face(
     embedding_length: int = 0,
     notes: str = "",
     selfie_object_key: str | None = None,
-) -> None:
-    """Insert one row into face_logs. Silently ignores DB errors."""
+    device_attendance_id: str | None = None,
+    raise_on_error: bool = False,
+) -> str | None:
+    """Insert one row into face_logs (idempotent when device_attendance_id is provided)."""
+    db = SessionLocal()
     try:
-        db = SessionLocal()
-        db.add(FaceLog(
+        entry = FaceLog(
             event_type=event_type,
             worker_id=worker_id,
             worker_name=worker_name,
@@ -35,11 +41,32 @@ def log_face(
             result=result,
             embedding_length=embedding_length,
             selfie_object_key=selfie_object_key,
+            device_attendance_id=device_attendance_id or None,
             notes=notes,
-        ))
+        )
+        db.add(entry)
         db.commit()
+        db.refresh(entry)
+        return str(entry.id)
+    except IntegrityError:
+        db.rollback()
+        if device_attendance_id:
+            existing = (
+                db.query(FaceLog)
+                .filter(FaceLog.device_attendance_id == device_attendance_id)
+                .first()
+            )
+            if existing:
+                return str(existing.id)
+        if raise_on_error:
+            raise
+        return None
     except Exception as e:
-        print(f"[DEBUG_LOGGER] face_log write failed: {e}")
+        db.rollback()
+        logger.warning("face_log write failed: %s", e)
+        if raise_on_error:
+            raise
+        return None
     finally:
         db.close()
 
@@ -60,11 +87,13 @@ def log_geofence(
     polygon_points: int,
     result: bool,
     notes: str = "",
-) -> None:
-    """Insert one row into geofence_logs. Silently ignores DB errors."""
+    device_attendance_id: str | None = None,
+    raise_on_error: bool = False,
+) -> str | None:
+    """Insert one row into geofence_logs (idempotent when device_attendance_id is provided)."""
+    db = SessionLocal()
     try:
-        db = SessionLocal()
-        db.add(GeofenceLog(
+        entry = GeofenceLog(
             event_type=event_type,
             worker_id=worker_id,
             worker_name=worker_name,
@@ -79,10 +108,31 @@ def log_geofence(
             radius_m=radius_m,
             polygon_points=polygon_points,
             result=result,
+            device_attendance_id=device_attendance_id or None,
             notes=notes,
-        ))
+        )
+        db.add(entry)
         db.commit()
+        db.refresh(entry)
+        return str(entry.id)
+    except IntegrityError:
+        db.rollback()
+        if device_attendance_id:
+            existing = (
+                db.query(GeofenceLog)
+                .filter(GeofenceLog.device_attendance_id == device_attendance_id)
+                .first()
+            )
+            if existing:
+                return str(existing.id)
+        if raise_on_error:
+            raise
+        return None
     except Exception as e:
-        print(f"[DEBUG_LOGGER] geofence_log write failed: {e}")
+        db.rollback()
+        logger.warning("geofence_log write failed: %s", e)
+        if raise_on_error:
+            raise
+        return None
     finally:
         db.close()

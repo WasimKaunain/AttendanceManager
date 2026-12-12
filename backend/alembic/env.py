@@ -1,7 +1,14 @@
 from logging.config import fileConfig
+from pathlib import Path
 import sys
 import os
-sys.path.append(os.path.abspath(os.getcwd()))
+BACKEND_DIR = str(Path(__file__).resolve().parents[1])
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
+from app.core.config import load_environment
+
+load_environment()
+
 from app.db.base import Base
 from sqlalchemy import create_engine
 from app.models.project import Project
@@ -13,9 +20,6 @@ from app.models.user import User
 from app.models.audit_log import AuditLog
 
 from alembic import context
-from dotenv import load_dotenv
-
-load_dotenv()
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
@@ -27,7 +31,8 @@ if DATABASE_URL:
     if DATABASE_URL.startswith("postgres://"):
         DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-    config.set_main_option("sqlalchemy.url", DATABASE_URL)
+    # Escape '%' for ConfigParser interpolation (e.g. percent-encoded '%40' in credentials)
+    config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -72,6 +77,9 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+DB_SSLMODE = os.getenv("DB_SSLMODE", "require").strip() or "require"
+
+
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode.
 
@@ -83,7 +91,7 @@ def run_migrations_online() -> None:
     connectable = create_engine(
         DATABASE_URL,
         pool_pre_ping=True,
-        connect_args={"sslmode": "require"}
+        connect_args={"sslmode": DB_SSLMODE},
     )
 
     with connectable.connect() as connection:

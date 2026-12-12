@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException, Form
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import or_, func
 from app.db.session import SessionLocal
 from app.services.attendance_response_service import serialize_attendance
@@ -7,19 +8,28 @@ from app.services.audit_service import log_action
 from app.services.geofence import is_within_geofence
 from app.services.face_service import is_same_person, cosine_similarity
 from app.services.debug_logger import log_face, log_geofence
-import uuid, shutil, os, json, pytz, math
+from app.services.upload_validation import read_limited_upload_sync, validate_image_bytes
+import uuid, os, json, pytz, math, logging
 from datetime import datetime, date, timedelta, timezone
 from app.models.worker import Worker
 from app.models.site import Site
 from app.models.attendance import AttendanceRecord
-from app.core.dependencies import require_mobile_user, require_admin, get_site_id_or_raise
-from app.core.security import create_access_token
+from app.models.debug_log import FaceLog
+from app.core.dependencies import (
+    get_active_db_user,
+    get_site_id_or_raise,
+    require_admin,
+    require_mobile_user,
+)
+from app.core.rate_limiter import rate_limit_dependency
+from app.core.security import create_access_token, password_fingerprint
 from app.schemas.mobile import (
     MobileWorkerResponse,
     LocationRequest,
     GeofenceResponse,
     FaceEnrollResponse,
     MobileAttendanceResponse,
+    MobileOfflineSyncResponse,
     EmbeddingPayload,
     MobileSiteOption,
     AdminSelectSiteRequest,
@@ -27,12 +37,86 @@ from app.schemas.mobile import (
     MobileWorkerPhotoResponse,
 )
 from app.services.image_service import save_compressed_attendance_image, format_site_folder
-from app.services.r2 import upload_file_to_r2, generate_presigned_download_url
+from app.services.r2 import upload_file_to_r2, generate_presigned_download_url, s3, R2_BUCKET
 from app.services.worker_photo_service import resolve_worker_profile_photo_key
 from app.services.image_service_failed import save_compressed_failed_face_image
 from uuid import UUID as _UUID
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/mobile", tags=["Mobile"])
+
+DEFAULT_OFFLINE_MAX_FUTURE_SKEW_SECONDS = 300
+DEFAULT_OFFLINE_MAX_AGE_DAYS = 30
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return default
+
+
+def _parse_and_validate_offline_timestamp(device_time_utc: str) -> datetime:
+    """Strictly parse ISO-8601 device_time_utc to UTC-naive and enforce skew/age bounds."""
+    raw = (device_time_utc or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="device_time_utc is required")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid device_time_utc timestamp") from exc
+
+    if dt.tzinfo is not None:
+        utc_dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    else:
+        utc_dt = dt
+
+    now_utc = datetime.utcnow()
+    max_future_seconds = _positive_int_env(
+        "OFFLINE_MAX_FUTURE_SKEW_SECONDS", DEFAULT_OFFLINE_MAX_FUTURE_SKEW_SECONDS
+    )
+    max_age_days = _positive_int_env("OFFLINE_MAX_AGE_DAYS", DEFAULT_OFFLINE_MAX_AGE_DAYS)
+
+    if utc_dt > now_utc + timedelta(seconds=max_future_seconds):
+        raise HTTPException(status_code=400, detail="device_time_utc is too far in the future")
+    if utc_dt < now_utc - timedelta(days=max_age_days):
+        raise HTTPException(status_code=400, detail="device_time_utc is older than allowed offline window")
+    return utc_dt
+
+
+def _write_validated_photo_temp(photo: UploadFile) -> str:
+    """Validate uploaded image size/content/MIME before writing a temporary file."""
+    raw_bytes = read_limited_upload_sync(photo)
+    validated = validate_image_bytes(raw_bytes, declared_content_type=photo.content_type)
+    temp_path = f"/tmp/{uuid.uuid4()}{validated.extension}"
+    with open(temp_path, "wb") as buffer:
+        buffer.write(validated.file_bytes)
+    return temp_path
+
+
+def _cleanup_temp_file(temp_path: str | None) -> None:
+    if not temp_path:
+        return
+    try:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    except Exception:
+        pass
+
+
+def _cleanup_new_r2_object(object_key: str | None) -> None:
+    if not object_key:
+        return
+    try:
+        s3.delete_object(Bucket=R2_BUCKET, Key=object_key)
+    except Exception:
+        logger.warning("Failed to clean up newly uploaded R2 object after DB rollback")
 
 
 def serialize_worker_mobile(w, role: str):
@@ -58,12 +142,7 @@ def serialize_worker_mobile(w, role: str):
 
     return data
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 def _audit_mobile(user: dict) -> dict:
@@ -113,6 +192,8 @@ def admin_select_site(data: AdminSelectSiteRequest,user=Depends(require_admin),d
         "site_id": str(site.id),
         "site_name": site.name,
     }
+    if user.get("pv") is not None:
+        token_data["pv"] = user["pv"]
 
     scoped_token = create_access_token(token_data)
 
@@ -151,10 +232,15 @@ def select_site_v2(
     user=Depends(require_mobile_user_unscoped),
     db: Session = Depends(get_db),
 ):
-    """Validate geofence and return a scoped JWT containing selected_site_id.
+    """Validate user authorization and geofence, then return a scoped JWT."""
+    db_user = get_active_db_user(db, user)
+    role = db_user.role
+    if role not in {"admin", "site_incharge"}:
+        raise HTTPException(status_code=403, detail="Invalid role")
 
-    Backward compatible: also includes site_id/site_name in token.
-    """
+    if role == "site_incharge" and db_user.site_id is not None and str(data.site_id) != str(db_user.site_id):
+        raise HTTPException(status_code=403, detail="Not authorized to select this site")
+
     site = (
         db.query(Site)
         .filter(
@@ -181,20 +267,20 @@ def select_site_v2(
     if not inside:
         raise HTTPException(status_code=403, detail="Outside geofence for selected site")
 
-    role = user.get("role")
-    if role not in {"admin", "site_incharge"}:
-        raise HTTPException(status_code=403, detail="Invalid role")
-
     token_data = {
-        "sub": user.get("sub"),
+        "sub": str(db_user.id),
         "role": role,
-        "name": user.get("name") or ("Admin" if role == "admin" else "Site Incharge"),
+        "name": db_user.employee_name or user.get("name") or ("Admin" if role == "admin" else "Site Incharge"),
         "selected_site_id": str(site.id),
         "selected_site_name": site.name,
         # Backward compatibility
         "site_id": str(site.id),
         "site_name": site.name,
     }
+    if getattr(db_user, "password_hash", None):
+        token_data["pv"] = password_fingerprint(db_user.password_hash)
+    elif user.get("pv") is not None:
+        token_data["pv"] = user["pv"]
 
     scoped_token = create_access_token(token_data)
 
@@ -528,6 +614,10 @@ def enroll_face(
 
     if not worker:
         raise HTTPException(status_code=404, detail="Worker not found")
+    if getattr(worker, "is_deleted", False):
+        raise HTTPException(status_code=403, detail="Worker is deleted and cannot be enrolled")
+    if (getattr(worker, "status", "active") or "").lower() != "active":
+        raise HTTPException(status_code=403, detail="Worker is inactive and cannot be enrolled")
 
     # Site incharge can enroll any worker regardless of which site they belong to
     site = db.query(Site).filter(Site.id == worker.site_id).first()
@@ -535,11 +625,16 @@ def enroll_face(
         raise HTTPException(status_code=404, detail="Site not found")
     site_folder = format_site_folder(site.name)
 
-    # Save enrolled image
-    file_bytes = photo.file.read()
-    object_key = f"{site_folder}/{worker.id}/Assets/profile.jpg"
+    # Save enrolled image after validating size and actual image content
+    raw_bytes = read_limited_upload_sync(photo)
+    validated = validate_image_bytes(raw_bytes, declared_content_type=photo.content_type)
+    object_key = f"{site_folder}/{worker.id}/Assets/profile{validated.extension}"
 
-    upload_file_to_r2(file_bytes=file_bytes,object_key=object_key,content_type="image/jpeg")
+    upload_file_to_r2(
+        file_bytes=validated.file_bytes,
+        object_key=object_key,
+        content_type=validated.content_type,
+    )
     
     worker.face_embedding = payload.embedding
     worker.photo_url = object_key
@@ -581,11 +676,8 @@ def verify_geofence(data: LocationRequest, user=Depends(require_mobile_user), db
     if not site:
         return GeofenceResponse(inside=False, site_id=None, site_name=None)
 
-    print(f"[GEOFENCE DEBUG] ── Site: {site.name}")
-    print(f"[GEOFENCE DEBUG] ── Site lat={site.latitude}, lng={site.longitude}")
-    print(f"[GEOFENCE DEBUG] ── Site radius={site.geofence_radius}m, boundary_type={site.boundary_type}")
-    print(f"[GEOFENCE DEBUG] ── polygon_coords raw={site.polygon_coords}")
-    print(f"[GEOFENCE DEBUG] ── Worker sent lat={data.latitude}, lng={data.longitude}")
+    logger.debug("[GEOFENCE DEBUG] Site: %s", site.name)
+    logger.debug("[GEOFENCE DEBUG] Site radius=%sm, boundary_type=%s", site.geofence_radius, site.boundary_type)
 
     inside, distance_m, poly_pts = is_within_geofence(
         data.latitude, data.longitude,
@@ -613,7 +705,7 @@ def verify_geofence(data: LocationRequest, user=Depends(require_mobile_user), db
         notes="pre-checkin geofence test",
     )
 
-    print(f"[GEOFENCE DEBUG] ── Result: inside={inside}")
+    logger.debug("[GEOFENCE DEBUG] Result: inside=%s", inside)
     return GeofenceResponse(inside=inside, site_id=site.id, site_name=site.name)
 
 # ===================== CHECK-IN =====================
@@ -634,7 +726,15 @@ def check_in(
     site = db.query(Site).filter(Site.id == site_id).first()
     if not site:
         raise HTTPException(400, "Invalid site")
-    print(f"Valid site and Site name : {site.name}")
+    logger.debug("Valid site: %s", site.name)
+
+    worker = db.query(Worker).filter(Worker.id == worker_id).first()
+    if not worker:
+        raise HTTPException(404, "Worker not found")
+    if getattr(worker, "is_deleted", False):
+        raise HTTPException(403, "Worker is deleted and cannot record attendance")
+    if (getattr(worker, "status", "active") or "").lower() != "active":
+        raise HTTPException(403, "Worker is inactive and cannot record attendance")
 
     # Store timestamps as UTC-naive values because DB columns are `timestamp without time zone`.
     # Using aware datetimes here can lead to inconsistent math when values round-trip through DB.
@@ -646,31 +746,40 @@ def check_in(
     if existing:
         raise HTTPException(400, "Already checked in today")
 
-    worker = db.query(Worker).filter(Worker.id == worker_id).first()
-    if not worker:
-        raise HTTPException(404, "Worker not found")
-
     # No site ownership check — site incharge can check in any worker regardless of their assigned site
 
     if not worker.face_embedding:
         raise HTTPException(400, "Worker face not enrolled")
 
-    # 1️⃣ Save temporarily
-    temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-    with open(temp_path, "wb") as buffer:
-        shutil.copyfileobj(photo.file, buffer)
+    # 1️⃣ Validate image size/content and save temporarily
+    temp_path = _write_validated_photo_temp(photo)
 
     try:
-        embedding_list = json.loads(embedding)
-        payload = EmbeddingPayload(embedding=embedding_list)
-    except:
-        raise HTTPException(400, "Invalid embedding format")
+        try:
+            embedding_list = json.loads(embedding)
+            payload = EmbeddingPayload(embedding=embedding_list)
+        except Exception:
+            raise HTTPException(400, "Invalid embedding format")
 
-    if not payload.embedding:
-        os.remove(temp_path)
-        raise HTTPException(400, "No face detected")
+        if not payload.embedding:
+            raise HTTPException(400, "No face detected")
 
-    if not is_same_person(payload.embedding, worker.face_embedding):
+        if not is_same_person(payload.embedding, worker.face_embedding):
+            similarity = cosine_similarity(payload.embedding, worker.face_embedding)
+            log_face(
+                event_type="check_in",
+                worker_id=str(worker.id),
+                worker_name=worker.full_name,
+                site_id=str(site.id),
+                site_name=site.name,
+                similarity_score=similarity,
+                threshold=float(os.getenv("THRESHOLD", 0.75)),
+                result=False,
+                embedding_length=len(payload.embedding),
+                notes="face verification failed",
+            )
+            raise HTTPException(403, "Face verification failed")
+
         similarity = cosine_similarity(payload.embedding, worker.face_embedding)
         log_face(
             event_type="check_in",
@@ -680,64 +789,47 @@ def check_in(
             site_name=site.name,
             similarity_score=similarity,
             threshold=float(os.getenv("THRESHOLD", 0.75)),
-            result=False,
+            result=True,
             embedding_length=len(payload.embedding),
-            notes="face verification failed",
+            notes="face verification passed",
         )
-        os.remove(temp_path)
-        raise HTTPException(403, "Face verification failed")
+        logger.debug("Similarity score: %.4f", similarity)
 
-    similarity = cosine_similarity(payload.embedding, worker.face_embedding)
-    log_face(
-        event_type="check_in",
-        worker_id=str(worker.id),
-        worker_name=worker.full_name,
-        site_id=str(site.id),
-        site_name=site.name,
-        similarity_score=similarity,
-        threshold=float(os.getenv("THRESHOLD", 0.75)),
-        result=True,
-        embedding_length=len(payload.embedding),
-        notes="face verification passed",
-    )
-    print("Similarity:", similarity)
+        # 3️⃣ Geofence validation
+        inside, distance_m, poly_pts = is_within_geofence(
+            latitude, longitude,
+            site.latitude, site.longitude,
+            site.geofence_radius,
+            boundary_type=getattr(site, "boundary_type", "circle"),
+            polygon_coords=getattr(site, "polygon_coords", None),
+        )
+        log_geofence(
+            event_type="check_in",
+            worker_id=str(worker.id),
+            worker_name=worker.full_name,
+            site_id=str(site.id),
+            site_name=site.name,
+            boundary_type=site.boundary_type,
+            site_lat=site.latitude,
+            site_lng=site.longitude,
+            worker_lat=latitude,
+            worker_lng=longitude,
+            distance_m=distance_m,
+            radius_m=site.geofence_radius,
+            polygon_points=poly_pts,
+            result=inside,
+        )
+        if not inside:
+            raise HTTPException(403, "Outside geofence")
 
-    # 3️⃣ Geofence validation
-    inside, distance_m, poly_pts = is_within_geofence(
-        latitude, longitude,
-        site.latitude, site.longitude,
-        site.geofence_radius,
-        boundary_type=getattr(site, "boundary_type", "circle"),
-        polygon_coords=getattr(site, "polygon_coords", None),
-    )
-    log_geofence(
-        event_type="check_in",
-        worker_id=str(worker.id),
-        worker_name=worker.full_name,
-        site_id=str(site.id),
-        site_name=site.name,
-        boundary_type=site.boundary_type,
-        site_lat=site.latitude,
-        site_lng=site.longitude,
-        worker_lat=latitude,
-        worker_lng=longitude,
-        distance_m=distance_m,
-        radius_m=site.geofence_radius,
-        polygon_points=poly_pts,
-        result=inside,
-    )
-    if not inside:
-        os.remove(temp_path)
-        raise HTTPException(403, "Outside geofence")
+        # Image stored under the check-in site's folder (manager's current site)
+        site_folder = format_site_folder(site.name)
 
-    # Image stored under the check-in site's folder (manager's current site)
-    site_folder = format_site_folder(site.name)
-
-    # 4️⃣ Save compressed to structured folder
-    permanent_path = save_compressed_attendance_image(temp_path=temp_path,site_name=site_folder,worker_id=worker.id,mode="Checkin", timezone_str=site.timezone)
-
-    # delete temp
-    os.remove(temp_path)
+        # 4️⃣ Save compressed to structured folder
+        permanent_path = save_compressed_attendance_image(temp_path=temp_path,site_name=site_folder,worker_id=worker.id,mode="Checkin", timezone_str=site.timezone)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
     # 5️⃣ Create attendance record
     record = AttendanceRecord(
@@ -786,8 +878,17 @@ def check_out(
 
     site = db.query(Site).filter(Site.id == site_id).first()
     if not site:
-        print("FAIL: Invalid site")
+        logger.warning("Check-out rejected: invalid site")
         raise HTTPException(400, "Invalid site")
+
+    worker = db.query(Worker).filter(Worker.id == worker_id).first()
+    if not worker:
+        logger.warning("Check-out rejected: worker not found")
+        raise HTTPException(400, "Worker not found")
+    if getattr(worker, "is_deleted", False):
+        raise HTTPException(403, "Worker is deleted and cannot record attendance")
+    if (getattr(worker, "status", "active") or "").lower() != "active":
+        raise HTTPException(403, "Worker is inactive and cannot record attendance")
 
     # Store timestamps as UTC-naive values because DB columns are `timestamp without time zone`.
     utc_now = datetime.utcnow()
@@ -801,37 +902,45 @@ def check_out(
     if record.check_out_time:
         raise HTTPException(400, "Already checked out")
 
-    worker = db.query(Worker).filter(Worker.id == worker_id).first()
-    if not worker:
-        print("FAIL: Worker not found")
-        raise HTTPException(400, "Worker not found")
-
     # No site ownership check — a worker can check out at a different site than where they checked in
 
     if not worker.face_embedding:
-        print("FAIL: Face not enrolled")
+        logger.warning("Check-out rejected: face not enrolled for worker=%s", worker_id)
         raise HTTPException(400, "Worker face not enrolled")
 
-    temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-    with open(temp_path, "wb") as buffer:
-        shutil.copyfileobj(photo.file, buffer)
+    temp_path = _write_validated_photo_temp(photo)
 
     try:
-        embedding_list = json.loads(embedding)
-        payload = EmbeddingPayload(embedding=embedding_list)
-    except Exception as e:
-        print("FAIL: Invalid embedding format", e)
-        raise HTTPException(400, "Invalid embedding format")
+        try:
+            embedding_list = json.loads(embedding)
+            payload = EmbeddingPayload(embedding=embedding_list)
+        except Exception:
+            logger.warning("Check-out rejected: invalid embedding format for worker=%s", worker_id)
+            raise HTTPException(400, "Invalid embedding format")
 
-    if not payload.embedding:
-        os.remove(temp_path)
-        print("FAIL: No face detected in payload")
-        raise HTTPException(400, "No face detected")
+        if not payload.embedding:
+            logger.warning("Check-out rejected: empty embedding for worker=%s", worker_id)
+            raise HTTPException(400, "No face detected")
 
-    similarity = cosine_similarity(payload.embedding, worker.face_embedding)
-    print("Similarity score:", similarity)
+        similarity = cosine_similarity(payload.embedding, worker.face_embedding)
+        logger.debug("Check-out similarity score=%.4f", similarity)
 
-    if not is_same_person(payload.embedding, worker.face_embedding):
+        if not is_same_person(payload.embedding, worker.face_embedding):
+            log_face(
+                event_type="check_out",
+                worker_id=str(worker.id),
+                worker_name=worker.full_name,
+                site_id=str(site.id),
+                site_name=site.name,
+                similarity_score=similarity,
+                threshold=float(os.getenv("THRESHOLD", 0.75)),
+                result=False,
+                embedding_length=len(payload.embedding),
+                notes="face verification failed",
+            )
+            logger.info("Check-out face verification failed for worker=%s", worker_id)
+            raise HTTPException(403, "Face verification failed")
+
         log_face(
             event_type="check_out",
             worker_id=str(worker.id),
@@ -840,67 +949,51 @@ def check_out(
             site_name=site.name,
             similarity_score=similarity,
             threshold=float(os.getenv("THRESHOLD", 0.75)),
-            result=False,
+            result=True,
             embedding_length=len(payload.embedding),
-            notes="face verification failed",
+            notes="face verification passed",
         )
-        os.remove(temp_path)
-        print("FAIL: Face verification failed")
-        raise HTTPException(403, "Face verification failed")
 
-    log_face(
-        event_type="check_out",
-        worker_id=str(worker.id),
-        worker_name=worker.full_name,
-        site_id=str(site.id),
-        site_name=site.name,
-        similarity_score=similarity,
-        threshold=float(os.getenv("THRESHOLD", 0.75)),
-        result=True,
-        embedding_length=len(payload.embedding),
-        notes="face verification passed",
-    )
+        inside, distance_m, poly_pts = is_within_geofence(
+            latitude,
+            longitude,
+            site.latitude,
+            site.longitude,
+            site.geofence_radius,
+            boundary_type=getattr(site, "boundary_type", "circle"),
+            polygon_coords=getattr(site, "polygon_coords", None),
+        )
+        log_geofence(
+            event_type="check_out",
+            worker_id=str(worker.id),
+            worker_name=worker.full_name,
+            site_id=str(site.id),
+            site_name=site.name,
+            boundary_type=site.boundary_type,
+            site_lat=site.latitude,
+            site_lng=site.longitude,
+            worker_lat=latitude,
+            worker_lng=longitude,
+            distance_m=distance_m,
+            radius_m=site.geofence_radius,
+            polygon_points=poly_pts,
+            result=inside,
+        )
+        logger.debug("Check-out geofence result=%s", inside)
 
-    inside, distance_m, poly_pts = is_within_geofence(
-        latitude,
-        longitude,
-        site.latitude,
-        site.longitude,
-        site.geofence_radius,
-        boundary_type=getattr(site, "boundary_type", "circle"),
-        polygon_coords=getattr(site, "polygon_coords", None),
-    )
-    log_geofence(
-        event_type="check_out",
-        worker_id=str(worker.id),
-        worker_name=worker.full_name,
-        site_id=str(site.id),
-        site_name=site.name,
-        boundary_type=site.boundary_type,
-        site_lat=site.latitude,
-        site_lng=site.longitude,
-        worker_lat=latitude,
-        worker_lng=longitude,
-        distance_m=distance_m,
-        radius_m=site.geofence_radius,
-        polygon_points=poly_pts,
-        result=inside,
-    )
-    print("Geofence result:", inside)
+        if not inside:
+            logger.info("Check-out rejected: outside geofence for worker=%s", worker_id)
+            raise HTTPException(403, "Outside geofence")
 
-    if not inside:
-        os.remove(temp_path)
-        print("FAIL: Outside geofence")
-        raise HTTPException(403, "Outside geofence")
+        logger.debug("Check-out face and geofence valid for worker=%s", worker_id)
 
-    print("PASS: Face + Geofence valid")
+        # Image stored under the check-out site's folder (manager's current site)
+        site_folder = format_site_folder(site.name)
 
-    # Image stored under the check-out site's folder (manager's current site)
-    site_folder = format_site_folder(site.name)
-
-    permanent_path = save_compressed_attendance_image(temp_path=temp_path,site_name=site_folder,worker_id=worker.id,mode="Checkout", timezone_str=site.timezone)
-
-    os.remove(temp_path)
+        permanent_path = save_compressed_attendance_image(temp_path=temp_path,site_name=site_folder,worker_id=worker.id,mode="Checkout", timezone_str=site.timezone)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
     record.check_out_site_id = site.id   # manager's current site — may differ from check-in site
     record.check_out_time = utc_now
@@ -984,13 +1077,143 @@ def mobile_sync_workers(
             data["face_embedding"] = w.face_embedding
         return data
 
+    active_ids = [
+        row[0]
+        for row in db.query(Worker.id)
+        .filter(Worker.status == "active", Worker.is_deleted == False)
+        .all()
+    ]
+
     return {
         "count": len(workers),
         "workers": [_serialize(w) for w in workers],
+        "active_worker_ids": active_ids,
     }
 
 
-@router.post("/offline/check-in", response_model=MobileAttendanceResponse)
+def _serialize_offline_attendance(
+    record: AttendanceRecord,
+    *,
+    device_attendance_id: str | None,
+    photo_stored: bool,
+) -> dict:
+    return {
+        "persisted": True,
+        "outcome": "attendance_recorded",
+        "event_id": str(record.id),
+        "device_attendance_id": device_attendance_id,
+        "photo_stored": photo_stored,
+        "local_verified": True,
+        "detail": None,
+        "id": record.id,
+        "worker_id": record.worker_id,
+        "check_in_site_id": record.check_in_site_id,
+        "check_out_site_id": record.check_out_site_id,
+        "project_id": record.project_id,
+        "date": record.date,
+        "check_in_time": record.check_in_time,
+        "check_out_time": record.check_out_time,
+        "status": record.status,
+        "total_hours": record.total_hours,
+        "overtime_hours": record.overtime_hours,
+        "is_late": record.is_late,
+    }
+
+
+def _handle_offline_failed_attempt(
+    *,
+    db: Session,
+    event_type: str,
+    worker: Worker,
+    site: Site,
+    similarity_score: float | None,
+    threshold: float | None,
+    device_attendance_id: str | None,
+    photo: UploadFile | None,
+    notes: str,
+) -> dict:
+    if device_attendance_id:
+        existing_log = (
+            db.query(FaceLog)
+            .filter(FaceLog.device_attendance_id == device_attendance_id)
+            .first()
+        )
+        if existing_log:
+            return {
+                "persisted": True,
+                "outcome": "failed_attempt_recorded",
+                "event_id": str(existing_log.id),
+                "device_attendance_id": device_attendance_id,
+                "photo_stored": bool(existing_log.selfie_object_key),
+                "local_verified": False,
+                "detail": "Local verification failed (recorded)",
+            }
+
+    selfie_key = None
+    if photo is not None:
+        temp_path = _write_validated_photo_temp(photo)
+        try:
+            selfie_key = save_compressed_failed_face_image(
+                temp_path=temp_path,
+                site_name=format_site_folder(site.name),
+                worker_id=str(worker.id),
+                event_type=event_type,
+                timezone_str=site.timezone,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to store failed-attempt photo",
+            ) from exc
+        finally:
+            _cleanup_temp_file(temp_path)
+
+    try:
+        face_log_id = log_face(
+            event_type=event_type,
+            worker_id=str(worker.id),
+            worker_name=worker.full_name,
+            site_id=str(site.id),
+            site_name=site.name,
+            similarity_score=similarity_score or 0.0,
+            threshold=threshold or 0.0,
+            result=False,
+            embedding_length=0,
+            notes=notes,
+            selfie_object_key=selfie_key,
+            device_attendance_id=device_attendance_id,
+            raise_on_error=True,
+        )
+    except Exception as exc:
+        _cleanup_new_r2_object(selfie_key)
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to persist failed-attempt log",
+        ) from exc
+
+    if not face_log_id:
+        _cleanup_new_r2_object(selfie_key)
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to persist failed-attempt log",
+        )
+
+    return {
+        "persisted": True,
+        "outcome": "failed_attempt_recorded",
+        "event_id": face_log_id,
+        "device_attendance_id": device_attendance_id,
+        "photo_stored": bool(selfie_key),
+        "local_verified": False,
+        "detail": "Local verification failed (recorded)",
+    }
+
+
+@router.post(
+    "/offline/check-in",
+    response_model=MobileOfflineSyncResponse,
+    dependencies=[Depends(rate_limit_dependency("mobile_offline_sync", default_max=120, default_window_seconds=60))],
+)
 def offline_check_in(
     worker_id: str = Form(...),
     latitude: float = Form(...),
@@ -1004,13 +1227,14 @@ def offline_check_in(
     user=Depends(require_mobile_user),
     db: Session = Depends(get_db),
 ):
-    """Store a locally-verified check-in (no server-side face verification).
+    """Store a locally-verified check-in or persist a failed attempt explicitly.
 
     Rules:
     - If local_verified is False => do NOT create attendance record.
-      Only write fail attempt to face_logs (auditing), then return 403.
-    - Geofence is still validated server-side.
-    - Photo is optional (can be uploaded later via /offline/selfie).
+      Persist failed attempt in face_logs (+ R2 selfie if provided) and return
+      an explicit persistence acknowledgement.
+    - If local_verified is True => check device_attendance_id idempotency before
+      logging or mutating state, validate geofence, and persist AttendanceRecord.
     """
 
     site_id = get_site_id_or_raise(user)
@@ -1018,60 +1242,47 @@ def offline_check_in(
     if not site:
         raise HTTPException(400, "Invalid site")
 
-    worker = db.query(Worker).filter(Worker.id == worker_id, Worker.is_deleted == False).first()
+    worker = db.query(Worker).filter(Worker.id == worker_id).first()
     if not worker:
         raise HTTPException(404, "Worker not found")
 
-    # Parse device time
-    try:
-        dt = datetime.fromisoformat(device_time_utc.replace("Z", "+00:00"))
-        if dt.tzinfo is not None:
-            utc_now = dt.astimezone(timezone.utc).replace(tzinfo=None)
-        else:
-            # assume already UTC-naive
-            utc_now = dt
-    except Exception:
-        # fallback on server time (still UTC-naive)
-        utc_now = datetime.utcnow()
+    # Strictly parse and validate device timestamp
+    utc_now = _parse_and_validate_offline_timestamp(device_time_utc)
 
     local_time = utc_now.replace(tzinfo=pytz.utc).astimezone(pytz.timezone(site.timezone))
 
     # Audit local fail (no attendance record)
     if not local_verified:
-        selfie_key = None
-        if photo is not None:
-            temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-            with open(temp_path, "wb") as buffer:
-                shutil.copyfileobj(photo.file, buffer)
-            try:
-                # Store failed attempt selfie separately for Media Repository review
-                selfie_key = save_compressed_failed_face_image(
-                    temp_path=temp_path,
-                    site_name=format_site_folder(site.name),
-                    worker_id=str(worker.id),
-                    event_type="offline_check_in",
-                    timezone_str=site.timezone,
-                )
-            finally:
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
-
-        log_face(
+        return _handle_offline_failed_attempt(
+            db=db,
             event_type="offline_check_in",
-            worker_id=str(worker.id) if worker else str(worker_id),
-            worker_name=worker.full_name if worker else "Unknown",
-            site_id=str(site.id),
-            site_name=site.name,
-            similarity_score=similarity_score or 0.0,
-            threshold=threshold or 0.0,
-            result=False,
-            embedding_length=0,
+            worker=worker,
+            site=site,
+            similarity_score=similarity_score,
+            threshold=threshold,
+            device_attendance_id=device_attendance_id,
+            photo=photo,
             notes="local_verified=false; attendance not created",
-            selfie_object_key=selfie_key,
         )
-        raise HTTPException(status_code=403, detail="Local verification failed")
+
+    # Idempotency check BEFORE active-worker rejection or geofence/face/audit/R2 side effects
+    if device_attendance_id:
+        existing_device = (
+            db.query(AttendanceRecord)
+            .filter(AttendanceRecord.device_attendance_id == device_attendance_id)
+            .first()
+        )
+        if existing_device:
+            return _serialize_offline_attendance(
+                existing_device,
+                device_attendance_id=device_attendance_id,
+                photo_stored=bool(existing_device.check_in_selfie_url),
+            )
+
+    if getattr(worker, "is_deleted", False):
+        raise HTTPException(403, "Worker is deleted and cannot record attendance")
+    if (getattr(worker, "status", "active") or "").lower() != "active":
+        raise HTTPException(403, "Worker is inactive and cannot record attendance")
 
     # Still validate geofence server-side
     inside, distance_m, poly_pts = is_within_geofence(
@@ -1099,15 +1310,10 @@ def offline_check_in(
         polygon_points=poly_pts,
         result=inside,
         notes=f"device_attendance_id={device_attendance_id}",
+        device_attendance_id=device_attendance_id,
     )
     if not inside:
         raise HTTPException(403, "Outside geofence")
-
-    if device_attendance_id:
-        existing_device = (db.query(AttendanceRecord).filter(AttendanceRecord.device_attendance_id == device_attendance_id).first())
-
-    if existing_device:
-        return existing_device
 
     # Prevent duplicate check-in for the same local date
     existing = db.query(AttendanceRecord).filter(
@@ -1129,26 +1335,28 @@ def offline_check_in(
         result=True,
         embedding_length=0,
         notes=f"device_local_verification_passed device_attendance_id={device_attendance_id}",
+        device_attendance_id=device_attendance_id,
     )
 
     selfie_key = None
     if photo is not None:
-        temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(photo.file, buffer)
-
+        temp_path = _write_validated_photo_temp(photo)
         site_folder = format_site_folder(site.name)
-        selfie_key = save_compressed_attendance_image(
-            temp_path=temp_path,
-            site_name=site_folder,
-            worker_id=worker.id,
-            mode="Checkin",
-            timezone_str=site.timezone,
-        )
         try:
-            os.remove(temp_path)
-        except Exception:
-            pass
+            selfie_key = save_compressed_attendance_image(
+                temp_path=temp_path,
+                site_name=site_folder,
+                worker_id=worker.id,
+                mode="Checkin",
+                timezone_str=site.timezone,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to store check-in photo",
+            ) from exc
+        finally:
+            _cleanup_temp_file(temp_path)
 
     record = AttendanceRecord(
         worker_id=worker_id,
@@ -1159,13 +1367,34 @@ def offline_check_in(
         check_in_lat=latitude,
         check_in_lng=longitude,
         check_in_selfie_url=selfie_key,
-        device_attendance_id=device_attendance_id,
+        device_attendance_id=device_attendance_id or None,
         status="checked_in",
         geofence_valid=True,
     )
 
     db.add(record)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        _cleanup_new_r2_object(selfie_key)
+        if device_attendance_id:
+            existing_device = (
+                db.query(AttendanceRecord)
+                .filter(AttendanceRecord.device_attendance_id == device_attendance_id)
+                .first()
+            )
+            if existing_device:
+                return _serialize_offline_attendance(
+                    existing_device,
+                    device_attendance_id=device_attendance_id,
+                    photo_stored=bool(existing_device.check_in_selfie_url),
+                )
+        raise HTTPException(status_code=500, detail="Failed to persist offline check-in") from exc
+    except Exception as exc:
+        db.rollback()
+        _cleanup_new_r2_object(selfie_key)
+        raise HTTPException(status_code=500, detail="Failed to persist offline check-in") from exc
     db.refresh(record)
 
     log_action(
@@ -1177,10 +1406,18 @@ def offline_check_in(
         **_audit_mobile(user),
     )
 
-    return record
+    return _serialize_offline_attendance(
+        record,
+        device_attendance_id=device_attendance_id,
+        photo_stored=bool(record.check_in_selfie_url),
+    )
 
 
-@router.post("/offline/check-out", response_model=MobileAttendanceResponse)
+@router.post(
+    "/offline/check-out",
+    response_model=MobileOfflineSyncResponse,
+    dependencies=[Depends(rate_limit_dependency("mobile_offline_sync", default_max=120, default_window_seconds=60))],
+)
 def offline_check_out(
     worker_id: str = Form(...),
     latitude: float = Form(...),
@@ -1194,67 +1431,52 @@ def offline_check_out(
     user=Depends(require_mobile_user),
     db: Session = Depends(get_db),
 ):
-    """Store a locally-verified check-out (no server-side face verification).
-
-    - If local_verified is False => do NOT update attendance record.
-      Only write fail attempt to face_logs and return 403.
-    - Geofence is still validated.
-    """
+    """Store a locally-verified check-out or persist a failed attempt explicitly."""
 
     site_id = get_site_id_or_raise(user)
     site = db.query(Site).filter(Site.id == site_id).first()
     if not site:
         raise HTTPException(400, "Invalid site")
 
-    worker = db.query(Worker).filter(Worker.id == worker_id, Worker.is_deleted == False).first()
+    worker = db.query(Worker).filter(Worker.id == worker_id).first()
     if not worker:
         raise HTTPException(404, "Worker not found")
 
-    try:
-        dt = datetime.fromisoformat(device_time_utc.replace("Z", "+00:00"))
-        if dt.tzinfo is not None:
-            utc_now = dt.astimezone(timezone.utc).replace(tzinfo=None)
-        else:
-            utc_now = dt
-    except Exception:
-        utc_now = datetime.utcnow()
+    utc_now = _parse_and_validate_offline_timestamp(device_time_utc)
 
     local_time = utc_now.replace(tzinfo=pytz.utc).astimezone(pytz.timezone(site.timezone))
 
     if not local_verified:
-        selfie_key = None
-        if photo is not None:
-            temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-            with open(temp_path, "wb") as buffer:
-                shutil.copyfileobj(photo.file, buffer)
-            try:
-                selfie_key = save_compressed_failed_face_image(
-                    temp_path=temp_path,
-                    site_name=format_site_folder(site.name),
-                    worker_id=str(worker.id),
-                    event_type="offline_check_out",
-                    timezone_str=site.timezone,
-                )
-            finally:
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
-
-        log_face(
+        return _handle_offline_failed_attempt(
+            db=db,
             event_type="offline_check_out",
-            worker_id=str(worker.id) if worker else str(worker_id),
-            worker_name=worker.full_name if worker else "Unknown",
-            site_id=str(site.id),
-            site_name=site.name,
-            similarity_score=similarity_score or 0.0,
-            threshold=threshold or 0.0,
-            result=False,
-            embedding_length=0,
+            worker=worker,
+            site=site,
+            similarity_score=similarity_score,
+            threshold=threshold,
+            device_attendance_id=device_attendance_id,
+            photo=photo,
             notes="local_verified=false; attendance not updated",
-            selfie_object_key=selfie_key,
         )
-        raise HTTPException(status_code=403, detail="Local verification failed")
+
+    # Idempotency check BEFORE active-worker rejection, duplicate-checkout rejection or logging side effects
+    if device_attendance_id:
+        existing_checkout = (
+            db.query(AttendanceRecord)
+            .filter(AttendanceRecord.check_out_device_attendance_id == device_attendance_id)
+            .first()
+        )
+        if existing_checkout:
+            return _serialize_offline_attendance(
+                existing_checkout,
+                device_attendance_id=device_attendance_id,
+                photo_stored=bool(existing_checkout.check_out_selfie_url),
+            )
+
+    if getattr(worker, "is_deleted", False):
+        raise HTTPException(403, "Worker is deleted and cannot record attendance")
+    if (getattr(worker, "status", "active") or "").lower() != "active":
+        raise HTTPException(403, "Worker is inactive and cannot record attendance")
 
     record = db.query(AttendanceRecord).filter(AttendanceRecord.worker_id == worker_id,AttendanceRecord.date == local_time.date(),).first()
 
@@ -1263,6 +1485,37 @@ def offline_check_out(
 
     if record.check_out_time:
         raise HTTPException(400, "Already checked out")
+
+    # Validate geofence server-side for offline check-out
+    inside, distance_m, poly_pts = is_within_geofence(
+        latitude,
+        longitude,
+        site.latitude,
+        site.longitude,
+        site.geofence_radius,
+        boundary_type=getattr(site, "boundary_type", "circle"),
+        polygon_coords=getattr(site, "polygon_coords", None),
+    )
+    log_geofence(
+        event_type="offline_check_out",
+        worker_id=str(worker.id),
+        worker_name=worker.full_name,
+        site_id=str(site.id),
+        site_name=site.name,
+        boundary_type=site.boundary_type,
+        site_lat=site.latitude,
+        site_lng=site.longitude,
+        worker_lat=latitude,
+        worker_lng=longitude,
+        distance_m=distance_m,
+        radius_m=site.geofence_radius,
+        polygon_points=poly_pts,
+        result=inside,
+        notes=f"device_attendance_id={device_attendance_id}",
+        device_attendance_id=device_attendance_id,
+    )
+    if not inside:
+        raise HTTPException(status_code=403, detail="Outside geofence")
 
     log_face(
         event_type="offline_check_out",
@@ -1275,31 +1528,34 @@ def offline_check_out(
         result=True,
         embedding_length=0,
         notes=f"device_local_verification_passed device_attendance_id={device_attendance_id}",
+        device_attendance_id=device_attendance_id,
     )
 
     selfie_key = None
     if photo is not None:
-        temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(photo.file, buffer)
-
+        temp_path = _write_validated_photo_temp(photo)
         site_folder = format_site_folder(site.name)
-        selfie_key = save_compressed_attendance_image(
-            temp_path=temp_path,
-            site_name=site_folder,
-            worker_id=worker.id,
-            mode="Checkout",
-            timezone_str=site.timezone,
-        )
         try:
-            os.remove(temp_path)
-        except Exception:
-            pass
+            selfie_key = save_compressed_attendance_image(
+                temp_path=temp_path,
+                site_name=site_folder,
+                worker_id=worker.id,
+                mode="Checkout",
+                timezone_str=site.timezone,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to store check-out photo",
+            ) from exc
+        finally:
+            _cleanup_temp_file(temp_path)
 
     record.check_out_site_id = site.id
     record.check_out_time = utc_now
     record.check_out_lat = latitude
     record.check_out_lng = longitude
+    record.check_out_device_attendance_id = device_attendance_id or None
     if selfie_key:
         record.check_out_selfie_url = selfie_key
     record.status = "checked_out"
@@ -1319,7 +1575,28 @@ def offline_check_out(
     dw_hours = getattr(worker, "daily_working_hours", None) or 0
     record.overtime_hours = max(0, total_hours - dw_hours)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        _cleanup_new_r2_object(selfie_key)
+        if device_attendance_id:
+            existing_checkout = (
+                db.query(AttendanceRecord)
+                .filter(AttendanceRecord.check_out_device_attendance_id == device_attendance_id)
+                .first()
+            )
+            if existing_checkout:
+                return _serialize_offline_attendance(
+                    existing_checkout,
+                    device_attendance_id=device_attendance_id,
+                    photo_stored=bool(existing_checkout.check_out_selfie_url),
+                )
+        raise HTTPException(status_code=500, detail="Failed to persist offline check-out") from exc
+    except Exception as exc:
+        db.rollback()
+        _cleanup_new_r2_object(selfie_key)
+        raise HTTPException(status_code=500, detail="Failed to persist offline check-out") from exc
     db.refresh(record)
 
     log_action(
@@ -1331,7 +1608,11 @@ def offline_check_out(
         **_audit_mobile(user),
     )
 
-    return record
+    return _serialize_offline_attendance(
+        record,
+        device_attendance_id=device_attendance_id,
+        photo_stored=bool(record.check_out_selfie_url),
+    )
 
 
 @router.post("/offline/selfie")
@@ -1349,36 +1630,67 @@ def offline_upload_selfie(
     if not site:
         raise HTTPException(400, "Invalid site")
 
+    mode_normalized = (mode or "").strip().lower()
+    if mode_normalized not in {"checkin", "checkout"}:
+        raise HTTPException(400, "Invalid mode. Must be Checkin or Checkout")
+
+    try:
+        _UUID(attendance_id)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Invalid attendance_id format")
+
     record = db.query(AttendanceRecord).filter(AttendanceRecord.id == attendance_id).first()
     if not record:
         raise HTTPException(404, "Attendance not found")
 
+    if mode_normalized == "checkin":
+        if str(record.check_in_site_id) != str(site.id):
+            raise HTTPException(403, "Not authorized to update selfie for this attendance record")
+    else:
+        if record.check_out_site_id is None or str(record.check_out_site_id) != str(site.id):
+            raise HTTPException(403, "Not authorized to update selfie for this attendance record")
+
+    raw_bytes = read_limited_upload_sync(photo)
+    validated = validate_image_bytes(raw_bytes, declared_content_type=photo.content_type)
+
     # Store under current site's folder (manager current site)
     site_folder = format_site_folder(site.name)
-
-    temp_path = f"/tmp/{uuid.uuid4()}.jpg"
-    with open(temp_path, "wb") as buffer:
-        shutil.copyfileobj(photo.file, buffer)
-
-    object_key = save_compressed_attendance_image(
-        temp_path=temp_path,
-        site_name=site_folder,
-        worker_id=record.worker_id,
-        mode=mode,
-        timezone_str=site.timezone,
-    )
+    temp_path = f"/tmp/{uuid.uuid4()}{validated.extension}"
+    object_key = None
 
     try:
-        os.remove(temp_path)
-    except Exception:
-        pass
+        with open(temp_path, "wb") as buffer:
+            buffer.write(validated.file_bytes)
 
-    if mode.lower() == "checkin":
-        record.check_in_selfie_url = object_key
-    else:
-        record.check_out_selfie_url = object_key
+        object_key = save_compressed_attendance_image(
+            temp_path=temp_path,
+            site_name=site_folder,
+            worker_id=record.worker_id,
+            mode="Checkin" if mode_normalized == "checkin" else "Checkout",
+            timezone_str=site.timezone,
+        )
 
-    db.commit()
+        if mode_normalized == "checkin":
+            record.check_in_selfie_url = object_key
+        else:
+            record.check_out_selfie_url = object_key
+
+        try:
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            if object_key:
+                try:
+                    s3.delete_object(Bucket=R2_BUCKET, Key=object_key)
+                except Exception:
+                    pass
+            raise HTTPException(500, "Failed to persist selfie reference") from exc
+    finally:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except Exception:
+            pass
 
     return {"message": "Selfie uploaded", "object_key": object_key}
 

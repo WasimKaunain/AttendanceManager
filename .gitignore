@@ -1,101 +1,61 @@
-# ==============================
+# ==============================================================================
 # Python / Backend
-# ==============================
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+venv/
+.venv/
 backend/venv/
-backend/__pycache__/
-backend/*.pyc
-backend/*.pyo
-backend/*.pyd
 backend/.env
+backend/uploads/
+backend/daily_attendance_images/
+backend/scripts/
 
-# Alembic cache
-backend/alembic/versions/__pycache__/
-
-# ==============================
-# Node / Frontend (Vite)
-# ==============================
-admin-dashboard/node_modules/
+# ==============================================================================
+# Node / Admin Dashboard (Vite + React)
+# ==============================================================================
+node_modules/
+dist/
 admin-dashboard/dist/
-admin-dashboard/.env
 admin-dashboard/.vite/
-
-# Logs
+admin-dashboard/.env
+admin-dashboard/.env.*
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# ==============================
-# Environment Files (ROOT)
-# ==============================
+# ==============================================================================
+# Docker, Deployment State & Secrets
+# ==============================================================================
 .env
 .env.docker
 .env.docker.*
 !.env.docker.example
-
-# Backups and Docker local data/logs
+.deploy-state/
 backups/
 docker-data/
 docker-logs/
-
-# Python / Cache
-.pytest_cache/
-.venv/
-venv/
-
-# Node
-node_modules/
-dist/
-
-# ==============================
-# OS / Editor Files
-# ==============================
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
-backend/uploads/
-backend/daily_attendance_images/
-backend/scripts
-
-# ==============================
-# Build / Cache
-# ==============================
 *.log
 *.sqlite3
 *.db
-__pycache__/
-*.egg-info/
-*.pyc
-*.pyo
-*.pyd
-structures.txt
 
-# Android
+# ==============================================================================
+# Nested Independent Repository & Historical Archive
+# ==============================================================================
 APK/
+/Restore/
 
-# Generated files
-*.apk
-*.aab
-*.ap_
-
-# Gradle
-.gradle
-build/
-
-# Android Studio
+# ==============================================================================
+# IDE & OS Files
+# ==============================================================================
 .idea/
-*.iml
-
-# Logs
-*.log
-
-# OS files
+.vscode/
 .DS_Store
 Thumbs.db
-
-# Keystore files
-*.jks
-*.keystore
-
-*local.properties
-/Restore/
+structures.txt
+admin-dashboard/src/structures.txt

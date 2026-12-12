@@ -12,12 +12,7 @@ from app.services.audit_service import log_action
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 def _audit_user(user: dict) -> dict:
