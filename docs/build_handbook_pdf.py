@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -39,6 +38,31 @@ UNICODE_REPLACEMENTS = {
     "’": "'",
 }
 
+BOX_MAP = str.maketrans(
+    {
+        "─": "-",
+        "│": "|",
+        "┌": "+",
+        "┐": "+",
+        "└": "+",
+        "┘": "+",
+        "├": "+",
+        "┤": "+",
+        "┬": "+",
+        "┴": "+",
+        "┼": "+",
+        "▶": ">",
+        "◀": "<",
+        "▲": "^",
+        "▼": "v",
+        "—": "---",
+        "–": "--",
+        "→": "->",
+        "≥": ">=",
+        "≤": "<=",
+    }
+)
+
 
 def escape_latex(text: str) -> str:
     """Escape plain text for LaTeX outside code spans."""
@@ -54,52 +78,71 @@ def escape_latex(text: str) -> str:
 
 
 def escape_code(text: str) -> str:
-    """Escape text for \\texttt{...} inline code spans."""
+    """Escape text for \\texttt{...} inline code spans with soft wrap points."""
     out = []
     for ch in text:
         if ch in LATEX_SPECIAL:
             out.append(LATEX_SPECIAL[ch])
+            if ch == "_":
+                out.append(r"\allowbreak{}")
         elif ch in UNICODE_REPLACEMENTS:
             out.append(UNICODE_REPLACEMENTS[ch])
+        elif ch in {"/", "."}:
+            out.append(ch + r"\allowbreak{}")
         else:
             out.append(ch)
     return "".join(out)
 
 
-def render_inline(text: str) -> str:
-    """Convert inline Markdown (**bold**, `code`, [label](url)) to LaTeX."""
-    # Tokenize inline code first so markdown inside backticks isn't parsed.
-    parts = re.split(r"(`[^`]+`)", text)
-    rendered: list[str] = []
+def _format_plain_and_italic(text: str, code_tokens: list[str]) -> str:
+    """Format *italic* and plain text, then restore code placeholders."""
+    parts = re.split(r"(\*[^*\s][^*]*\*)", text)
+    out: list[str] = []
     for part in parts:
-        if part.startswith("`") and part.endswith("`") and len(part) >= 2:
-            code_body = escape_code(part[1:-1])
-            rendered.append(rf"\texttt{{\small {code_body}}}")
-            continue
-
-        # Handle markdown links [label](url)
-        pos = 0
-        segment_out: list[str] = []
-        for match in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", part):
-            segment_out.append(_format_emphasis(part[pos : match.start()]))
-            label = _format_emphasis(match.group(1))
-            url = match.group(2).replace("%", r"\%").replace("#", r"\#")
-            segment_out.append(rf"\href{{{url}}}{{{label}}}")
-            pos = match.end()
-        segment_out.append(_format_emphasis(part[pos:]))
-        rendered.append("".join(segment_out))
-    return "".join(rendered)
+        if part.startswith("*") and part.endswith("*") and len(part) >= 3:
+            out.append(rf"\textit{{{escape_latex(part[1:-1])}}}")
+        else:
+            out.append(escape_latex(part))
+    joined = "".join(out)
+    for idx, latex_code in enumerate(code_tokens):
+        joined = joined.replace(f"@@CODE{idx}@@", latex_code)
+    return joined
 
 
-def _format_emphasis(text: str) -> str:
+def _format_emphasis(text: str, code_tokens: list[str]) -> str:
+    """Format **bold** (including bold wrapping code tokens) and *italic*."""
     tokens = re.split(r"(\*\*[^*]+\*\*)", text)
     out: list[str] = []
     for tok in tokens:
         if tok.startswith("**") and tok.endswith("**") and len(tok) >= 4:
-            out.append(rf"\textbf{{{escape_latex(tok[2:-2])}}}")
+            inner = _format_plain_and_italic(tok[2:-2], code_tokens)
+            out.append(rf"\textbf{{{inner}}}")
         else:
-            out.append(escape_latex(tok))
+            out.append(_format_plain_and_italic(tok, code_tokens))
     return "".join(out)
+
+
+def render_inline(text: str) -> str:
+    """Convert inline Markdown (`code`, **bold**, *italic*, [label](url)) to LaTeX."""
+    code_tokens: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(rf"\texttt{{{escape_code(match.group(1))}}}")
+        return f"@@CODE{idx}@@"
+
+    stashed = re.sub(r"`([^`]+)`", _stash_code, text)
+
+    pos = 0
+    rendered: list[str] = []
+    for match in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", stashed):
+        rendered.append(_format_emphasis(stashed[pos : match.start()], code_tokens))
+        label = _format_emphasis(match.group(1), code_tokens)
+        url = match.group(2).replace("%", r"\%").replace("#", r"\#")
+        rendered.append(rf"\href{{{url}}}{{{label}}}")
+        pos = match.end()
+    rendered.append(_format_emphasis(stashed[pos:], code_tokens))
+    return "".join(rendered)
 
 
 def is_table_separator(line: str) -> bool:
@@ -111,18 +154,21 @@ def is_table_separator(line: str) -> bool:
 
 
 def parse_table_row(line: str) -> list[str]:
-    return [c.strip() for c in line.strip().strip("|").split("|")]
+    cells = re.split(r"(?<!\\)\|", line.strip().strip("|"))
+    return [c.strip().replace(r"\|", "|") for c in cells]
 
 
 def compute_col_widths(num_cols: int) -> list[float]:
-    """Return fractional \\textwidth widths summing ~0.92 for clean A4 longtables."""
+    """Return fractional \\textwidth widths accounting for \\tabcolsep padding."""
     if num_cols == 2:
-        return [0.28, 0.64]
+        return [0.27, 0.63]
     if num_cols == 3:
-        return [0.18, 0.44, 0.30]
+        return [0.21, 0.23, 0.44]
     if num_cols == 4:
-        return [0.18, 0.28, 0.20, 0.26]
-    w = round(0.92 / max(num_cols, 1), 3)
+        return [0.17, 0.19, 0.23, 0.27]
+    if num_cols == 5:
+        return [0.15, 0.17, 0.12, 0.21, 0.21]
+    w = round(0.86 / max(num_cols, 1), 3)
     return [w] * num_cols
 
 
@@ -133,11 +179,13 @@ def render_table(rows: list[list[str]]) -> str:
     body = rows[1:]
     num_cols = len(header)
     widths = compute_col_widths(num_cols)
-    col_spec = " ".join(rf"p{{{w:.3f}\textwidth}}" for w in widths)
+    col_spec = " ".join(rf">{{\raggedright\arraybackslash}}p{{{w:.3f}\textwidth}}" for w in widths)
+    font_cmd = r"\scriptsize" if num_cols >= 5 else (r"\footnotesize" if num_cols == 4 else r"\small")
 
     lines = [
         r"\begingroup",
-        r"\small",
+        font_cmd,
+        r"\setlength{\tabcolsep}{4pt}",
         r"\setlength{\LTleft}{0pt}",
         r"\setlength{\LTright}{0pt}",
         rf"\begin{{longtable}}{{{col_spec}}}",
@@ -155,7 +203,7 @@ def render_table(rows: list[list[str]]) -> str:
     for row in body:
         padded = (row + [""] * num_cols)[:num_cols]
         lines.append(" & ".join(render_inline(c) for c in padded) + r" \\")
-        lines.append(r"\addlinespace[3pt]")
+        lines.append(r"\addlinespace[4pt]")
     lines.extend([r"\end{longtable}", r"\endgroup", ""])
     return "\n".join(lines)
 
@@ -165,7 +213,6 @@ def convert_markdown_to_latex(md_text: str) -> str:
     out: list[str] = []
 
     i = 0
-    # Skip top title block (lines before first ---) since we build a dedicated cover page.
     while i < len(lines) and lines[i].strip() != "---":
         i += 1
     if i < len(lines) and lines[i].strip() == "---":
@@ -174,31 +221,40 @@ def convert_markdown_to_latex(md_text: str) -> str:
     in_code = False
     code_lang = ""
     code_lines: list[str] = []
-    list_stack: list[str] = []  # "itemize" or "enumerate"
+    list_stack: list[str] = []
 
     def close_lists(target_depth: int = 0) -> None:
         while len(list_stack) > target_depth:
-            env = list_stack.pop()
-            out.append(rf"\end{{{env}}}")
+            out.append(rf"\end{{{list_stack.pop()}}}")
 
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
 
-        # Fenced code blocks
         if stripped.startswith("```"):
             if not in_code:
                 close_lists()
                 in_code = True
-                code_lang = stripped[3:].strip()
+                code_lang = stripped[3:].strip().lower()
                 code_lines = []
             else:
                 in_code = False
-                caption = f"Diagram / Source ({escape_latex(code_lang)})" if code_lang else "Listing"
-                out.append(rf"\begin{{lstlisting}}[caption={{{caption}}}]")
-                out.extend(code_lines)
-                out.append(r"\end{lstlisting}")
-                out.append("")
+                if code_lang == "tikz":
+                    out.append(r"\begin{center}")
+                    if any("right=" in cl for cl in code_lines):
+                        out.append(r"\resizebox{0.96\textwidth}{!}{%")
+                        out.extend(code_lines)
+                        out.append(r"}")
+                    else:
+                        out.extend(code_lines)
+                    out.append(r"\end{center}")
+                    out.append("")
+                else:
+                    caption = f"Source / Config ({escape_latex(code_lang)})" if code_lang else "Listing"
+                    out.append(rf"\begin{{lstlisting}}[caption={{{caption}}}]")
+                    out.extend(cl.translate(BOX_MAP) for cl in code_lines)
+                    out.append(r"\end{lstlisting}")
+                    out.append("")
             i += 1
             continue
 
@@ -207,14 +263,12 @@ def convert_markdown_to_latex(md_text: str) -> str:
             i += 1
             continue
 
-        # Horizontal rule
         if stripped == "---":
             close_lists()
             out.append(r"\vspace{4pt}\noindent\rule{\textwidth}{0.4pt}\vspace{6pt}")
             i += 1
             continue
 
-        # Tables
         if stripped.startswith("|") and i + 1 < len(lines) and is_table_separator(lines[i + 1]):
             close_lists()
             table_rows = [parse_table_row(line)]
@@ -225,27 +279,40 @@ def convert_markdown_to_latex(md_text: str) -> str:
             out.append(render_table(table_rows))
             continue
 
-        # Headings
         if stripped.startswith("# "):
             close_lists()
-            title = render_inline(stripped[2:].strip())
-            out.append(rf"\chapter{{{title}}}")
+            out.append(rf"\chapter{{{render_inline(stripped[2:].strip())}}}")
             i += 1
             continue
         if stripped.startswith("## "):
             close_lists()
-            title = render_inline(stripped[3:].strip())
-            out.append(rf"\section{{{title}}}")
+            out.append(rf"\section{{{render_inline(stripped[3:].strip())}}}")
             i += 1
             continue
         if stripped.startswith("### "):
             close_lists()
-            title = render_inline(stripped[4:].strip())
-            out.append(rf"\subsection{{{title}}}")
+            out.append(rf"\subsection{{{render_inline(stripped[4:].strip())}}}")
+            i += 1
+            continue
+        if stripped.startswith("#### "):
+            close_lists()
+            out.append(rf"\subsubsection{{{render_inline(stripped[5:].strip())}}}")
             i += 1
             continue
 
-        # Bullet / numbered lists (supports 1-level nesting via 2+ leading spaces)
+        if stripped.startswith("> "):
+            close_lists()
+            quote_lines = [render_inline(stripped[2:].strip())]
+            i += 1
+            while i < len(lines) and lines[i].strip().startswith("> "):
+                quote_lines.append(render_inline(lines[i].strip()[2:].strip()))
+                i += 1
+            out.append(r"\begin{quote}\small")
+            out.append(" ".join(quote_lines))
+            out.append(r"\end{quote}")
+            out.append("")
+            continue
+
         bullet_m = re.match(r"^(\s*)-\s+(.*)$", line)
         num_m = re.match(r"^(\s*)\d+\.\s+(.*)$", line)
         if bullet_m or num_m:
@@ -262,18 +329,19 @@ def convert_markdown_to_latex(md_text: str) -> str:
                 list_stack.append(env)
                 out.append(rf"\begin{{{env}}}")
 
-            out.append(rf"\item {render_inline(body)}")
+            if body.startswith("[ ] "):
+                out.append(rf"\item[$\square$] {render_inline(body[4:])}")
+            else:
+                out.append(rf"\item {render_inline(body)}")
             i += 1
             continue
 
-        # Blank line
         if not stripped:
             close_lists()
             out.append("")
             i += 1
             continue
 
-        # Normal paragraph
         close_lists()
         out.append(render_inline(stripped))
         i += 1
@@ -286,15 +354,29 @@ PREAMBLE = r"""\documentclass[11pt,a4paper]{report}
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
-\usepackage[margin=20mm,headheight=14pt]{geometry}
+\usepackage[margin=18mm,headheight=14pt]{geometry}
 \usepackage{xcolor}
 \usepackage{booktabs}
 \usepackage{longtable}
 \usepackage{array}
+\usepackage{amssymb}
+\usepackage{graphicx}
 \usepackage{fancyhdr}
 \usepackage{listings}
 \usepackage{titlesec}
-\usepackage[hidelinks,bookmarks=true,colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[
+  hidelinks,
+  bookmarks=true,
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  urlcolor=blue!55!black,
+  pdftitle={Attendance Manager and AttendCrew - Technical Handover Handbook (v2.1)},
+  pdfauthor={Attendance Manager Engineering Handover},
+  pdfsubject={Architecture, APIs, Database, Android, Security, Operations and SOW Traceability},
+  pdfkeywords={Attendance Manager, AttendCrew, FastAPI, React, Kotlin, MobileFaceNet, Docker, PostgreSQL}
+]{hyperref}
 
 \definecolor{codebg}{HTML}{F6F8FA}
 \definecolor{codeframe}{HTML}{D0D7DE}
@@ -315,20 +397,25 @@ PREAMBLE = r"""\documentclass[11pt,a4paper]{report}
 
 \titleformat{\chapter}[display]
   {\normalfont\Large\bfseries\color{accent}}
-  {\chaptername\ \thechapter}{6pt}{\LARGE}
-\titlespacing*{\chapter}{0pt}{-10pt}{12pt}
+  {\chaptername\ \thechapter}{4pt}{\LARGE}
+\titlespacing*{\chapter}{0pt}{-12pt}{10pt}
+
+\setcounter{tocdepth}{2}
+\raggedbottom
+\sloppy
+\emergencystretch 3em
 
 \pagestyle{fancy}
 \fancyhf{}
 \fancyhead[L]{\small\textcolor{gray}{Attendance Manager \& AttendCrew --- Technical Handover Handbook}}
-\fancyhead[R]{\small\textcolor{gray}{v1.0}}
+\fancyhead[R]{\small\textcolor{gray}{v2.1}}
 \fancyfoot[L]{\small\textcolor{gray}{Internal Engineering Documentation (No Secrets)}}
 \fancyfoot[R]{\small\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\footrulewidth}{0.4pt}
 
 \setlength{\parindent}{0pt}
-\setlength{\parskip}{5pt}
+\setlength{\parskip}{4pt}
 
 \begin{document}
 
@@ -344,10 +431,10 @@ PREAMBLE = r"""\documentclass[11pt,a4paper]{report}
 \textbf{Project Name} & Attendance Manager (Web Admin Dashboard \& Backend API) \\
 \textbf{Mobile Product} & AttendCrew (Android Application) \\
 \textbf{Repositories} & \texttt{WasimKaunain/AttendanceManager} \& \texttt{WasimKaunain/AttendCrew} \\
-\textbf{Version} & 1.0 \\
-\textbf{Date} & 2026-12-12 \\
-\textbf{Intended Audience} & Software Engineering, DevOps, QA, and Technical Operations Teams \\
-\textbf{Confidentiality} & Internal Engineering Handover --- Contains No Secrets or Credentials \\
+\textbf{Version} & 2.1 \\
+\textbf{Date} & 2026-12-13 \\
+\textbf{Intended Audience} & Software Engineering, DevOps, QA, Security, and Tech Ops Teams \\
+\textbf{Confidentiality} & Internal Engineering Handover --- Contains No Secrets or Keys \\
 \bottomrule
 \end{tabular}
 \vfill
@@ -386,6 +473,8 @@ def build_pdf() -> None:
                 cwd=str(tmp_path),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode != 0:
                 tail = "\n".join(result.stdout.splitlines()[-40:])
