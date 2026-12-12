@@ -1,5 +1,8 @@
+import logging
 import math
 import json
+
+logger = logging.getLogger(__name__)
 from typing import Optional, List, Any
 
 
@@ -84,12 +87,12 @@ def is_within_geofence(
         if isinstance(polygon_coords, list) and len(polygon_coords) >= 3:
             result = _point_in_polygon(lat1, lon1, polygon_coords)
             distance = _haversine_distance(lat1, lon1, lat2, lon2)
-            print(f"[GEOFENCE DEBUG] ── polygon check ({len(polygon_coords)} pts) → inside={result}, haversine_dist={distance:.2f}m")
+            logger.debug("Geofence polygon check (%d pts) -> inside=%s, haversine_dist=%.2fm", len(polygon_coords), result, distance)
             return result, distance, len(polygon_coords)
         else:
-            print(f"[GEOFENCE DEBUG] ── polygon_coords invalid or < 3 points, falling back to circle")
+            logger.debug("Geofence polygon_coords invalid or < 3 points, falling back to circle")
 
     # Default: circle
     distance = _haversine_distance(lat1, lon1, lat2, lon2)
-    print(f"[GEOFENCE DEBUG] ── haversine distance={distance:.2f}m, radius={radius_m}m → inside={distance <= radius_m}")
+    logger.debug("Geofence haversine distance=%.2fm, radius=%.2fm -> inside=%s", distance, radius_m, distance <= radius_m)
     return distance <= radius_m, distance, 0

@@ -41,4 +41,10 @@ class UserUpdate(BaseModel):
 # =========================
 class UserResponse(ORMBase, UserBase):
     id: UUID
-    plain_password: Optional[str] = None  # Only present for site_incharge
+    has_viewable_password: bool = False
+
+
+class UserPasswordResponse(BaseModel):
+    user_id: UUID
+    username: str
+    password: str

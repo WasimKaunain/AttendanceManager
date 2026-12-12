@@ -11,7 +11,7 @@ class User(Base):
     username = Column(String, unique=True, nullable=False)
     email = Column(String, unique=True, nullable=True)  # Required for admin, nullable for site_incharge
     password_hash = Column(String, nullable=False)
-    plain_password = Column(String, nullable=True)  # Stored only for site_incharge (for admin visibility)
+    encrypted_password = Column(String, nullable=True)  # Fernet-encrypted password for site_incharge
     role = Column(String, nullable=False)
     site_id = Column(UUID(as_uuid=True))
     status = Column(String, default="active")

@@ -16,12 +16,7 @@ from uuid import UUID
 router = APIRouter(prefix="/projects", tags=["Projects"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 def _audit_user(user: dict) -> dict:
@@ -95,7 +90,11 @@ def force_delete_project(project_id: str, db: Session = Depends(get_db), current
 
 
 @router.get("/{project_id}/summary")
-def project_summary(project_id: str, db: Session = Depends(get_db)):
+def project_summary(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_admin),
+):
 
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:

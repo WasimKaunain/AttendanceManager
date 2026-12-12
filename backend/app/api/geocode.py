@@ -1,11 +1,20 @@
 import os
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException
 import requests
-from dotenv import load_dotenv
+from app.core.config import load_environment
+from app.core.dependencies import require_admin
+from app.core.rate_limiter import rate_limit_dependency
 
-load_dotenv()
+load_environment()
 
-router = APIRouter(prefix="/geocode", tags=["Geocode"])
+router = APIRouter(
+    prefix="/geocode",
+    tags=["Geocode"],
+    dependencies=[
+        Depends(require_admin),
+        Depends(rate_limit_dependency("geocode", default_max=60, default_window_seconds=60)),
+    ],
+)
 
 
 def _get_google_key() -> str:

@@ -27,6 +27,7 @@ class GeofenceLog(Base):
     radius_m       = Column(Float,  nullable=True)
     polygon_points = Column(Integer, nullable=True)   # 0 for circle
     result         = Column(Boolean, nullable=False)  # True = INSIDE, False = OUTSIDE
+    device_attendance_id = Column(String, nullable=True, unique=True)
     notes          = Column(Text,   nullable=True)
 
 
@@ -48,5 +49,6 @@ class FaceLog(Base):
     result           = Column(Boolean, nullable=False)  # True = PASS, False = FAIL
     embedding_length = Column(Integer, nullable=True)
     selfie_object_key = Column(String, nullable=True)  # R2 object key for failed attempts
+    device_attendance_id = Column(String, nullable=True, unique=True)
 
     notes            = Column(Text,   nullable=True)

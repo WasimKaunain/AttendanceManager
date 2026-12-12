@@ -21,10 +21,15 @@ from app.models.attendance import AttendanceRecord
 from app.models.site import Site
 from app.models.payroll import PayrollEntry
 from app.schemas.worker import WorkerCreate, WorkerResponse, WorkerUpdate, ActionResponse, ForceDeleteRequest, ArchiveRequest, WorkerBulkRequest
-from app.core.dependencies import require_admin
+from app.core.dependencies import get_active_db_user, get_current_user, require_admin
 from app.services.audit_service import log_action
 from app.services.r2 import generate_presigned_download_url, upload_file_to_r2, s3, R2_BUCKET
 from app.services.image_service import format_site_folder
+from app.services.upload_validation import (
+    generate_safe_asset_filename,
+    read_limited_upload_async,
+    validate_image_bytes,
+)
 from app.services.worker_photo_service import resolve_worker_profile_photo_key
 
 router = APIRouter(prefix="/workers", tags=["Workers"])
@@ -33,12 +38,7 @@ router = APIRouter(prefix="/workers", tags=["Workers"])
 # -----------------------------
 # DB Dependency
 # -----------------------------
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 # -----------------------------
@@ -139,7 +139,7 @@ def sanitize_name(name: str):
     return name
 
 
-@router.get("/template-excel")
+@router.get("/template-excel", dependencies=[Depends(require_admin)])
 def download_worker_template(db: Session = Depends(get_db)):
 
     projects = (
@@ -680,11 +680,35 @@ def force_delete_worker(worker_id: str, payload: ForceDeleteRequest, db: Session
 # WORKER PHOTO
 # --------------------------------------------------
 @router.get("/{worker_id}/photo")
-def get_worker_photo(worker_id: str, db: Session = Depends(get_db)):
+def get_worker_photo(
+    worker_id: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    db_user = get_active_db_user(db, current_user)
+    role = db_user.role
+    if role not in {"admin", "site_incharge"}:
+        raise HTTPException(403, "Insufficient permissions")
+
     worker = db.query(Worker).filter(Worker.id == worker_id).first()
 
     if not worker:
         raise HTTPException(404, "Worker not found")
+
+    if role == "site_incharge":
+        if worker.site_id is None:
+            raise HTTPException(403, "Not authorized to access this worker's photo")
+        token_site_id = current_user.get("selected_site_id") or current_user.get("site_id")
+        if db_user.site_id is not None:
+            # Assigned site_incharge: must match authoritative DB site_id (and token claim if present)
+            if str(worker.site_id) != str(db_user.site_id):
+                raise HTTPException(403, "Not authorized to access this worker's photo")
+            if token_site_id and str(token_site_id) != str(db_user.site_id):
+                raise HTTPException(403, "Site assignment has changed; please log in again")
+        else:
+            # Unassigned V2 site_incharge: must have a site-scoped token matching worker.site_id
+            if not token_site_id or str(worker.site_id) != str(token_site_id):
+                raise HTTPException(403, "Not authorized to access this worker's photo")
 
     photo_key = resolve_worker_profile_photo_key(worker, db)
     if not photo_key:
@@ -741,25 +765,29 @@ async def upload_worker_asset(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    """Upload a file into the worker's Assets folder on R2."""
+    """Upload a validated image file into the worker's Assets folder on R2."""
     worker = db.query(Worker).filter(Worker.id == worker_id).first()
     if not worker:
         raise HTTPException(404, "Worker not found")
 
-    prefix = _worker_asset_prefix(worker, db)
-    object_key = f"{prefix}{file.filename}"
+    raw_bytes = await read_limited_upload_async(file)
+    validated = validate_image_bytes(raw_bytes, declared_content_type=file.content_type)
+    safe_name = generate_safe_asset_filename(file.filename, validated.extension)
 
-    file_bytes = await file.read()
+    prefix = _worker_asset_prefix(worker, db)
+    object_key = f"{prefix}{safe_name}"
+
     upload_file_to_r2(
-        file_bytes=file_bytes,
+        file_bytes=validated.file_bytes,
         object_key=object_key,
-        content_type=file.content_type or "application/octet-stream",
+        content_type=validated.content_type,
     )
 
     return {
         "message": "File uploaded successfully",
         "key": object_key,
-        "name": file.filename,
+        "name": safe_name,
+        "content_type": validated.content_type,
     }
 
 
@@ -770,9 +798,17 @@ def delete_worker_asset(worker_id: str, key: str, db: Session = Depends(get_db))
     if not worker:
         raise HTTPException(404, "Worker not found")
 
-    # Safety: ensure the key actually belongs to this worker
+    # Safety: ensure the key strictly belongs to this worker's Assets/ folder (no prefix confusion or traversal)
     prefix = _worker_asset_prefix(worker, db)
-    if not key.startswith(prefix.rstrip("/")):
+    if (
+        not key
+        or "\\" in key
+        or key.startswith("/")
+        or ".." in key.split("/")
+        or not key.startswith(prefix)
+        or len(key) <= len(prefix)
+        or "/" in key[len(prefix):]
+    ):
         raise HTTPException(403, "Key does not belong to this worker's assets")
 
     try:
@@ -1043,7 +1079,7 @@ def delete_payroll_entry(
 
     return {"message": "Entry deleted"}
 
-@router.post("/bulk-validate")
+@router.post("/bulk-validate", dependencies=[Depends(require_admin)])
 def bulk_validate_workers(
     payload: WorkerBulkRequest,
     db: Session = Depends(get_db)

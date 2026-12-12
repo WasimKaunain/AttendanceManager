@@ -45,9 +45,8 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appgroup app /app/app
 COPY --chown=appuser:appgroup alembic /app/alembic
 COPY --chown=appuser:appgroup alembic.ini /app/alembic.ini
-COPY --chown=appuser:appgroup scripts /app/scripts
 
-RUN mkdir -p /app/logs /tmp && chown -R appuser:appgroup /app/logs
+RUN mkdir -p /app/logs /app/scripts /tmp && chown -R appuser:appgroup /app/logs /app/scripts
 
 USER appuser
 
@@ -56,5 +55,5 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3)" || exit 1
 
-# Single worker required while OTP state (app/services/otp_store.py) is stored in-memory
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# Single worker required while OTP state (app/services/otp_store.py) and rate limiter are in-memory
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers"]

@@ -1,9 +1,12 @@
+import logging
 from csv import writer
 import pandas as pd
 import uuid,os
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.drawing.image import Image
+
+logger = logging.getLogger(__name__)
 
 
 _HEADER_FILL  = "0B1F3A"
@@ -81,7 +84,7 @@ def generate_excel(report_data: dict) -> str:
 
             logo_path = os.path.join(PROJECT_ROOT, "Assets", "AINTSOL_LOGO.png")
 
-            print("LOGO PATH:", logo_path)  # debug once
+            logger.debug("Excel report logo path: %s", logo_path)
 
             if os.path.exists(logo_path):
                 logo = Image(logo_path)
@@ -91,10 +94,10 @@ def generate_excel(report_data: dict) -> str:
                 # logo_col = get_column_letter(total_columns - 1)
                 # ws.add_image(logo, f"{logo_col}3")
             else:
-                print("Logo NOT found:", logo_path)
+                logger.debug("Excel report logo not found: %s", logo_path)
 
         except Exception as e:
-            print("Logo load failed:", e)
+            logger.warning("Excel report logo load failed: %s", e)
 
         # ─────────────────────────────────────────────
         # ⬜ EXACTLY ONE BLANK ROW AFTER METADATA

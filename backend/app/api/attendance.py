@@ -11,12 +11,7 @@ from app.models.site import Site
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from app.db.session import get_db
 
 
 @router.get("/", response_model=list[AttendanceResponse], dependencies=[Depends(require_admin)])

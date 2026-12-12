@@ -4,6 +4,7 @@ import {
   createUser,
   updateUser,
   deleteUser,
+  viewUserPassword,
 } from "./services";
 
 export function useUsers() {
@@ -39,6 +40,10 @@ export function useUsers() {
     setUsers((prev) => prev.filter((u) => u.id !== id));
   };
 
+  const fetchUserPassword = async (id, options) => {
+    return await viewUserPassword(id, options);
+  };
+
   useEffect(() => {
     fetchUsers();
   }, []);
@@ -49,6 +54,7 @@ export function useUsers() {
     addUser,
     editUser,
     removeUser,
+    fetchUserPassword,
     refresh: fetchUsers,
   };
 }

@@ -1,5 +1,8 @@
+import logging
 import numpy as np
 import os
+
+logger = logging.getLogger(__name__)
 
 THRESHOLD = float(os.getenv("THRESHOLD", 0.75))
 def cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -13,6 +16,6 @@ def is_same_person(emb1, emb2) -> bool:
         return False
 
     similarity = cosine_similarity(emb1, emb2)
-    print("Similarity:", similarity)
+    logger.debug("Face similarity computed: %.4f", similarity)
 
     return similarity >= THRESHOLD

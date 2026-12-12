@@ -1,7 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useUsers } from "./hooks";
 import UserFormDialog from "./components/UserFormDialog";
-import { Pencil, Trash2, ArrowLeft, CheckCircle2, XCircle, X, AlertTriangle, Eye, EyeOff, ChevronDown, ShieldCheck } from "lucide-react";
+import { Pencil, Trash2, ArrowLeft, CheckCircle2, XCircle, X, AlertTriangle, Eye, ChevronDown, ShieldCheck, KeyRound } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import DashboardLayout from "@/layout/DashboardLayout";
 import PageHeader from "@/shared/components/PageHeader";
@@ -64,8 +64,62 @@ function DeleteConfirmDialog({ open, onConfirm, onCancel }) {
   );
 }
 
+// ── View Password Dialog ──────────────────────────────
+function ViewPasswordDialog({ state, onClose }) {
+  if (!state.open) return null;
+  return (
+    <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center z-50">
+      <div className="bg-white dark:bg-slate-800 rounded-t-3xl sm:rounded-3xl p-6 sm:p-8 w-full sm:w-[400px] shadow-2xl">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 bg-blue-100 dark:bg-blue-900/40 rounded-full flex items-center justify-center">
+              <KeyRound className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-gray-800 dark:text-slate-100">Site In-Charge Password</h3>
+              {state.username && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">{state.username}</p>
+              )}
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            title="Close"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {state.loading ? (
+          <p className="text-sm text-slate-500 dark:text-slate-400 py-4 text-center">Fetching password...</p>
+        ) : state.error ? (
+          <p className="text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/30 rounded-xl p-3 mb-4">
+            {state.error}
+          </p>
+        ) : (
+          <div className="bg-slate-100 dark:bg-slate-900/60 rounded-xl p-4 mb-4 text-center">
+            <span className="font-mono text-base tracking-wider text-gray-800 dark:text-slate-100 select-all break-all">
+              {state.password}
+            </span>
+          </div>
+        )}
+
+        <div className="flex justify-end">
+          <button
+            onClick={onClose}
+            className="px-5 py-2 bg-gray-100 dark:bg-slate-700 dark:text-slate-200 rounded-xl hover:bg-gray-200 dark:hover:bg-slate-600 transition text-sm font-medium"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── User Card ──────────────────────────────────────────
-function UserCard({ user, canEdit, revealedPasswords, toggleReveal, setSelectedUser, setOpen, setDeleteTargetId }) {
+function UserCard({ user, canEdit, onViewPassword, setSelectedUser, setOpen, setDeleteTargetId }) {
   return (
     <div className="bg-white dark:bg-slate-800 rounded-2xl p-5 md:p-6 shadow-lg hover:shadow-2xl transition-all duration-300 transform hover:-translate-y-1 hover:scale-[1.02]">
       {/* Employee Name */}
@@ -98,19 +152,17 @@ function UserCard({ user, canEdit, revealedPasswords, toggleReveal, setSelectedU
       {user.role !== "admin" && (
         <div className="flex items-center gap-2 text-sm dark:text-slate-300 mb-4 flex-wrap">
           <strong>Password:</strong>
-          {user.plain_password ? (
+          {user.has_viewable_password ? (
             <>
-              <span className="font-mono tracking-widest text-gray-700 dark:text-slate-200 select-all">
-                {revealedPasswords[user.id] ? user.plain_password : "••••••••"}
+              <span className="font-mono tracking-widest text-gray-700 dark:text-slate-200">
+                ••••••••
               </span>
               <button
-                onClick={() => toggleReveal(user.id)}
+                onClick={() => onViewPassword(user)}
                 className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition ml-1"
-                title={revealedPasswords[user.id] ? "Hide password" : "Reveal password"}
+                title="View password"
               >
-                {revealedPasswords[user.id]
-                  ? <EyeOff className="w-4 h-4" />
-                  : <Eye className="w-4 h-4" />}
+                <Eye className="w-4 h-4" />
               </button>
             </>
           ) : (
@@ -151,17 +203,41 @@ function UserCard({ user, canEdit, revealedPasswords, toggleReveal, setSelectedU
   );
 }
 
+const EMPTY_PASSWORD_DIALOG = {
+  open: false,
+  loading: false,
+  username: "",
+  password: "",
+  error: "",
+};
+
 // ── Main Page ──────────────────────────────────────────
 export default function UsersPage() {
-  const { users, loading, addUser, editUser, removeUser } = useUsers();
+  const { users, loading, addUser, editUser, removeUser, fetchUserPassword } = useUsers();
   const { user: currentUser } = useAuth();   // logged-in admin's own profile
   const [open, setOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState(null);
   const [deleteTargetId, setDeleteTargetId] = useState(null);
   const [toasts, setToasts] = useState([]);
-  const [revealedPasswords, setRevealedPasswords] = useState({});
+  const [passwordDialog, setPasswordDialog] = useState(EMPTY_PASSWORD_DIALOG);
   const [adminsOpen, setAdminsOpen] = useState(false);
+  const passwordRequestRef = useRef({ id: 0, controller: null });
   const navigate = useNavigate();
+
+  const cancelPasswordRequest = () => {
+    passwordRequestRef.current.id += 1;
+    if (passwordRequestRef.current.controller) {
+      passwordRequestRef.current.controller.abort();
+      passwordRequestRef.current.controller = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      cancelPasswordRequest();
+      setPasswordDialog(EMPTY_PASSWORD_DIALOG);
+    };
+  }, [currentUser?.id]);
 
   const admins       = users.filter((u) => u.role === "admin");
   const siteIncharges = users.filter((u) => u.role !== "admin");
@@ -172,8 +248,59 @@ export default function UsersPage() {
     return cardUser.id === currentUser?.id;              // admin — only own card
   };
 
-  const toggleReveal = (id) =>
-    setRevealedPasswords((prev) => ({ ...prev, [id]: !prev[id] }));
+  const handleViewPassword = async (targetUser) => {
+    cancelPasswordRequest();
+    const requestId = passwordRequestRef.current.id;
+    const controller = new AbortController();
+    passwordRequestRef.current.controller = controller;
+
+    setPasswordDialog({
+      open: true,
+      loading: true,
+      username: targetUser.username,
+      password: "",
+      error: "",
+    });
+    try {
+      const data = await fetchUserPassword(targetUser.id, { signal: controller.signal });
+      if (passwordRequestRef.current.id !== requestId || controller.signal.aborted) {
+        return;
+      }
+      setPasswordDialog({
+        open: true,
+        loading: false,
+        username: data.username || targetUser.username,
+        password: data.password,
+        error: "",
+      });
+    } catch (err) {
+      if (
+        passwordRequestRef.current.id !== requestId ||
+        controller.signal.aborted ||
+        err?.code === "ERR_CANCELED" ||
+        err?.name === "CanceledError"
+      ) {
+        return;
+      }
+      const msg = err?.response?.data?.detail || "Failed to fetch password.";
+      setPasswordDialog({
+        open: true,
+        loading: false,
+        username: targetUser.username,
+        password: "",
+        error: typeof msg === "string" ? msg : "Failed to fetch password.",
+      });
+    } finally {
+      if (passwordRequestRef.current.id === requestId) {
+        passwordRequestRef.current.controller = null;
+      }
+    }
+  };
+
+  const handleClosePasswordDialog = () => {
+    cancelPasswordRequest();
+    setPasswordDialog(EMPTY_PASSWORD_DIALOG);
+  };
 
   const showToast = (message, type = "success") => {
     const id = Date.now();
@@ -286,8 +413,7 @@ export default function UsersPage() {
                       key={user.id}
                       user={user}
                       canEdit={canEdit}
-                      revealedPasswords={revealedPasswords}
-                      toggleReveal={toggleReveal}
+                      onViewPassword={handleViewPassword}
                       setSelectedUser={setSelectedUser}
                       setOpen={setOpen}
                       setDeleteTargetId={setDeleteTargetId}
@@ -308,8 +434,7 @@ export default function UsersPage() {
                   key={user.id}
                   user={user}
                   canEdit={canEdit}
-                  revealedPasswords={revealedPasswords}
-                  toggleReveal={toggleReveal}
+                  onViewPassword={handleViewPassword}
                   setSelectedUser={setSelectedUser}
                   setOpen={setOpen}
                   setDeleteTargetId={setDeleteTargetId}
@@ -331,6 +456,11 @@ export default function UsersPage() {
         open={!!deleteTargetId}
         onConfirm={handleDeleteConfirm}
         onCancel={() => setDeleteTargetId(null)}
+      />
+
+      <ViewPasswordDialog
+        state={passwordDialog}
+        onClose={handleClosePasswordDialog}
       />
     </div>
     </DashboardLayout>

@@ -7,10 +7,10 @@ import {
   Marker,
 } from "@vis.gl/react-google-maps";
 import { Search, X, MapPin, Maximize2, Minimize2, Trash2, CircleDot, Hexagon } from "lucide-react";
+import api from "@/core/api/axios";
 
 const GOOGLE_MAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "").trim();
 const HAS_GOOGLE_MAPS_KEY = GOOGLE_MAPS_KEY.length > 0;
-const API_BASE        = import.meta.env.VITE_API_BASE_URL;
 
 // ─────────────────────────────────────────────────────────────
 // MapContent — lives inside <Map> so useMap() works
@@ -110,8 +110,8 @@ function MapContent({
       if (mode === "circle") {
         setCircleCenter({ lat, lng });
         try {
-          const res  = await fetch(`${API_BASE}/geocode/reverse?lat=${lat}&lon=${lng}`);
-          const data = await res.json();
+          const res  = await api.get("/geocode/reverse", { params: { lat, lon: lng } });
+          const data = res.data;
           onAddressResolved(data.display_name || `${lat.toFixed(5)}, ${lng.toFixed(5)}`);
         } catch {
           onAddressResolved(`${lat.toFixed(5)}, ${lng.toFixed(5)}`);
@@ -122,9 +122,8 @@ function MapContent({
           if (next.length === 3) {
             const avgLat = next.reduce((s, p) => s + p.lat, 0) / next.length;
             const avgLng = next.reduce((s, p) => s + p.lng, 0) / next.length;
-            fetch(`${API_BASE}/geocode/reverse?lat=${avgLat}&lon=${avgLng}`)
-              .then((r) => r.json())
-              .then((d) => onAddressResolved(d.display_name || ""))
+            api.get("/geocode/reverse", { params: { lat: avgLat, lon: avgLng } })
+              .then((r) => onAddressResolved(r.data?.display_name || ""))
               .catch(() => {});
           }
           return next;
@@ -198,8 +197,8 @@ function SearchBox({ onSelect }) {
     debounceRef.current = setTimeout(async () => {
       setLoading(true);
       try {
-        const res  = await fetch(`${API_BASE}/geocode/autocomplete?q=${encodeURIComponent(query)}`);
-        const data = await res.json();
+        const res  = await api.get("/geocode/autocomplete", { params: { q: query } });
+        const data = res.data;
         setSuggestions(Array.isArray(data) ? data : []);
       } catch {
         setSuggestions([]);
@@ -213,8 +212,8 @@ function SearchBox({ onSelect }) {
     setQuery(item.description);
     setSuggestions([]);
     try {
-      const res  = await fetch(`${API_BASE}/geocode/place?place_id=${item.place_id}`);
-      const data = await res.json();
+      const res  = await api.get("/geocode/place", { params: { place_id: item.place_id } });
+      const data = res.data;
       if (data.lat != null) {
         onSelect({ lat: data.lat, lng: data.lng, address: data.address });
       }
@@ -312,8 +311,8 @@ export default function MapPickerModal({ open, onClose, onConfirm, initialMode =
         setFlyTo({ lat, lng, zoom: 16 });
         if (mode === "circle") setCircleCenter({ lat, lng });
         try {
-          const res  = await fetch(`${API_BASE}/geocode/reverse?lat=${lat}&lon=${lng}`);
-          const data = await res.json();
+          const res  = await api.get("/geocode/reverse", { params: { lat, lon: lng } });
+          const data = res.data;
           setAddress(data.display_name || `${lat.toFixed(5)}, ${lng.toFixed(5)}`);
         } catch {
           setAddress(`${lat.toFixed(5)}, ${lng.toFixed(5)}`);
