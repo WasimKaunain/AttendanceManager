@@ -19,10 +19,14 @@ def _is_docs_enabled() -> bool:
     return env in {"development", "dev", "local"}
 
 
+
 def create_app() -> FastAPI:
     docs_enabled = _is_docs_enabled()
+    root_path = os.getenv("ROOT_PATH", "").rstrip("/")
+
     application = FastAPI(
         title="Attendance Manager API",
+        root_path=root_path,
         docs_url="/docs" if docs_enabled else None,
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
